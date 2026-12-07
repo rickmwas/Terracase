@@ -83,8 +83,12 @@ async def get_current_user(
         )
     except JWTError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
+    try:
+        user_id = UUID(str(payload.get("sub", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
     result = await db.execute(
-        select(User).options(selectinload(User.role)).where(User.id == payload["sub"])
+        select(User).options(selectinload(User.role)).where(User.id == user_id)
     )
     user = result.scalar_one_or_none()
     if not user or not user.is_active:

@@ -25,10 +25,10 @@ def upgrade() -> None:
                     'case_registered', 'out_of_scope'
                 );
             ELSE
-                ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS 'awaiting_information';
-                ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS 'registry_review';
-                ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS 'case_registered';
-                ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS 'out_of_scope';
+                EXECUTE 'ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS ''awaiting_information''';
+                EXECUTE 'ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS ''registry_review''';
+                EXECUTE 'ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS ''case_registered''';
+                EXECUTE 'ALTER TYPE complaint_status ADD VALUE IF NOT EXISTS ''out_of_scope''';
             END IF;
         END $$;
         """
