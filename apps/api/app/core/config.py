@@ -23,6 +23,15 @@ class Settings(BaseSettings):
     ai_model: str | None = None
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-2.0-flash"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_chat_model: str = "llama3.1"
+    ollama_embed_model: str = "nomic-embed-text"
+    fastembed_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    ai_embedding_provider: str = "fastembed"
+    ai_embedding_dimensions: int = Field(default=384, ge=32, le=4096)
+    ai_embedding_version: str = "v1"
+    ai_rerank_provider: str = "none"
+    require_malware_scan_for_indexing: bool = True
     ai_external_processing_approved: bool = False
     ai_request_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     ai_max_retries: int = Field(default=2, ge=0, le=5)
@@ -63,6 +72,15 @@ class Settings(BaseSettings):
             for origin in self.cors_origins
         ):
             problems.append("APP_CORS_ORIGINS must contain only explicit HTTPS origins")
+        embedding_provider = self.ai_embedding_provider.strip().lower()
+        environment = self.app_env.strip().lower()
+        if embedding_provider == "local_hash":
+            if environment in {"prod", "production"}:
+                problems.append("AI_EMBEDDING_PROVIDER=local_hash is not permitted in production")
+            elif environment not in {"test", "testing"}:
+                problems.append("AI_EMBEDDING_PROVIDER=local_hash is only permitted in tests")
+        if self.ai_embedding_dimensions != 384:
+            problems.append("AI_EMBEDDING_DIMENSIONS must match the 384-dimensional vector schema")
         if problems:
             raise ValueError("Unsafe production configuration: " + "; ".join(problems))
         return self

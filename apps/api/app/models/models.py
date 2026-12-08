@@ -3,19 +3,25 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
     Enum,
+    FetchedValue,
+    Float,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
+from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, RoleName, TimestampMixin, UUIDMixin
@@ -143,7 +149,16 @@ class CaseAssignment(Base, UUIDMixin, TimestampMixin):
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     case: Mapped[Case] = relationship(back_populates="assignments")
     user: Mapped[User] = relationship(back_populates="assignments")
-    __table_args__ = (UniqueConstraint("case_id", "user_id", name="uq_case_assignment"),)
+    __table_args__ = (
+        UniqueConstraint("case_id", "user_id", name="uq_case_assignment"),
+        Index(
+            "uq_case_assignments_one_active",
+            "case_id",
+            unique=True,
+            postgresql_where=text("active IS TRUE"),
+            sqlite_where=text("active = 1"),
+        ),
+    )
 
 
 class Document(Base, UUIDMixin, TimestampMixin):
@@ -162,6 +177,13 @@ class Document(Base, UUIDMixin, TimestampMixin):
     extraction_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
     extracted_text: Mapped[str | None] = mapped_column(Text)
     extracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    page_count: Mapped[int | None] = mapped_column(Integer)
+    extraction_method: Mapped[str | None] = mapped_column(String(40))
+    extraction_confidence: Mapped[float | None] = mapped_column(Float)
+    retrieval_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
+    is_current: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    supersedes_document_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("documents.id", ondelete="SET NULL"))
     complaint: Mapped[Complaint | None] = relationship(back_populates="documents")
 
 
@@ -380,7 +402,16 @@ class SettlementAgreement(Base, UUIDMixin, TimestampMixin):
     status: Mapped[str] = mapped_column(String(30), default="proposed", nullable=False)
     complainant_accepted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     advocate_accepted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    __table_args__ = (CheckConstraint("amount >= 0", name="ck_settlement_amount_nonnegative"),)
+    __table_args__ = (
+        CheckConstraint("amount >= 0", name="ck_settlement_amount_nonnegative"),
+        Index(
+            "uq_settlement_one_accepted_per_referral",
+            "referral_id",
+            unique=True,
+            postgresql_where=text("status = 'accepted'"),
+            sqlite_where=text("status = 'accepted'"),
+        ),
+    )
 
 
 class FinancialObligation(Base, UUIDMixin, TimestampMixin):
@@ -482,8 +513,202 @@ class BackgroundJob(Base, UUIDMixin, TimestampMixin):
     idempotency_key: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
 
 
+class VoiceCallJob(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "voice_call_jobs"
+    idempotency_key: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
+    purpose: Mapped[str] = mapped_column(String(40), nullable=False)
+    reference: Mapped[str] = mapped_column(String(50), index=True, nullable=False)
+    case_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    communication_preference: Mapped[str] = mapped_column(String(30), nullable=False)
+    contact_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="queued", nullable=False)
+    eligibility_reason: Mapped[str | None] = mapped_column(String(255))
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    requested_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    sessions: Mapped[list["VoiceCallSession"]] = relationship(back_populates="job")
+    __table_args__ = (
+        CheckConstraint("attempts >= 0 AND max_attempts > 0", name="ck_voice_call_job_attempts"),
+        CheckConstraint("is_synthetic IS TRUE", name="ck_voice_call_job_synthetic_only"),
+        Index("ix_voice_call_jobs_dispatch", "status", "scheduled_at", "next_attempt_at"),
+    )
+
+
+class VoiceCallSession(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "voice_call_sessions"
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("voice_call_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(30), nullable=False)
+    provider_call_id: Mapped[str | None] = mapped_column(String(150), index=True)
+    state: Mapped[str] = mapped_column(String(30), default="queued", nullable=False)
+    outcome: Mapped[str | None] = mapped_column(String(50))
+    consent_recorded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    verification_code_hash: Mapped[str | None] = mapped_column(String(64))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tool_results: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    job: Mapped[VoiceCallJob] = relationship(back_populates="session")
+    tool_executions: Mapped[list["VoiceToolExecution"]] = relationship(back_populates="session")
+    __table_args__ = (
+        CheckConstraint("state IN ('queued', 'connected', 'transfer_requested', 'completed', 'failed')", name="ck_voice_call_session_state"),
+    )
+
+
+class VoiceToolExecution(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "voice_tool_executions"
+    call_session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("voice_call_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    tool_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    result_json: Mapped[dict | None] = mapped_column(JSON)
+    session: Mapped[VoiceCallSession] = relationship(back_populates="tool_executions")
+    __table_args__ = (
+        UniqueConstraint("call_session_id", "idempotency_key", name="uq_voice_tool_session_idempotency"),
+        CheckConstraint("status IN ('pending', 'completed')", name="ck_voice_tool_execution_status"),
+    )
+
+
+class VoiceCallbackRequest(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "voice_callback_requests"
+    call_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("voice_call_sessions.id", ondelete="SET NULL"), index=True
+    )
+    reference: Mapped[str] = mapped_column(String(50), index=True, nullable=False)
+    preferred_window: Mapped[str] = mapped_column(String(80), nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="open", nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    __table_args__ = (
+        CheckConstraint("is_synthetic IS TRUE", name="ck_voice_callback_synthetic_only"),
+        CheckConstraint("status IN ('open', 'assigned', 'completed')", name="ck_voice_callback_status"),
+    )
+
+
+class VoiceWebhookEvent(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "voice_webhook_events"
+    provider: Mapped[str] = mapped_column(String(30), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(150), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    call_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("voice_call_sessions.id", ondelete="SET NULL"), index=True
+    )
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_voice_webhook_provider_event"),
+        CheckConstraint("is_synthetic IS TRUE", name="ck_voice_webhook_synthetic_only"),
+    )
+
+
 class ComplaintCategory(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "complaint_categories"
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
+class InstitutionalDocument(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "institutional_documents"
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    citation_code: Mapped[str | None] = mapped_column(String(120), index=True)
+    language: Mapped[str] = mapped_column(String(10), default="en", server_default="en", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    storage_key: Mapped[str | None] = mapped_column(String(1024))
+    retrieval_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
+    uploaded_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    chunks: Mapped[list["InstitutionalChunk"]] = relationship(back_populates="document", cascade="all, delete-orphan")
+
+
+class InstitutionalChunk(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "institutional_chunks"
+    institutional_document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("institutional_documents.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    document_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    page_number: Mapped[int | None] = mapped_column(Integer)
+    paragraph_index: Mapped[int | None] = mapped_column(Integer)
+    section_heading: Mapped[str | None] = mapped_column(String(255))
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(384).with_variant(JSON(), "sqlite"))
+    embedding_model: Mapped[str | None] = mapped_column(String(100))
+    embedding_version: Mapped[str | None] = mapped_column(String(40))
+    search_tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR().with_variant(Text(), "sqlite"),
+        server_default=FetchedValue(),
+        nullable=True,
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    document: Mapped[InstitutionalDocument] = relationship(back_populates="chunks")
+    __table_args__ = (
+        UniqueConstraint(
+            "institutional_document_id",
+            "chunk_index",
+            name="uq_institutional_chunks_document_chunk_index",
+        ),
+        Index("ix_institutional_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
+        Index(
+            "ix_institutional_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
+
+
+class DocumentChunk(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "document_chunks"
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    complaint_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("complaints.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    case_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("cases.id", ondelete="CASCADE"), index=True
+    )
+    document_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    page_number: Mapped[int | None] = mapped_column(Integer)
+    paragraph_index: Mapped[int | None] = mapped_column(Integer)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_start: Mapped[int] = mapped_column(Integer, nullable=False)
+    char_end: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(384).with_variant(JSON(), "sqlite"))
+    embedding_model: Mapped[str | None] = mapped_column(String(100))
+    embedding_version: Mapped[str | None] = mapped_column(String(40))
+    search_tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR().with_variant(Text(), "sqlite"),
+        server_default=FetchedValue(),
+        nullable=True,
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"), nullable=False)
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id",
+            "chunk_index",
+            name="uq_document_chunks_document_chunk_index",
+        ),
+        Index("ix_document_chunks_case_active", "case_id", "is_active"),
+        Index("ix_document_chunks_complaint_active", "complaint_id", "is_active"),
+        Index("ix_document_chunks_search_tsv", "search_tsv", postgresql_using="gin"),
+        Index(
+            "ix_document_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )

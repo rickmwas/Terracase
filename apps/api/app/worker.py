@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pyttsx3
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 
 from app.core.config import get_settings
 from app.core.database import SessionFactory, engine
@@ -17,12 +17,14 @@ from app.models.models import (
     BackgroundJob,
     CaseBriefing,
     Document,
+    DocumentChunk,
     DocumentProcessingJob,
     Notification,
     User,
 )
 from app.services.email import EmailDeliveryError, get_email_provider
-from app.services.documents import extract_document_text
+from app.services.documents import extract_document_with_provenance
+from app.services.rag import index_case_document
 from app.services.storage import LocalDocumentStorage
 
 logger = logging.getLogger("terracase.worker")
@@ -30,6 +32,10 @@ settings = get_settings()
 storage = LocalDocumentStorage()
 MAX_JOB_ATTEMPTS = 3
 RETRY_BASE_DELAY_SECONDS = 1
+
+
+class DocumentScanBlockedError(RuntimeError):
+    pass
 
 
 async def process_next_job() -> bool:
@@ -69,7 +75,7 @@ async def process_next_job() -> bool:
             raise ValueError(f"Unsupported background task type: {task_type}")
     except Exception as exc:
         logger.exception("Background job %s (%s) failed", job_id, task_type)
-        retry = attempt < MAX_JOB_ATTEMPTS
+        retry = attempt < MAX_JOB_ATTEMPTS and not isinstance(exc, DocumentScanBlockedError)
         retry_at = (
             datetime.now(timezone.utc)
             + timedelta(seconds=min(RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)), 30))
@@ -137,43 +143,96 @@ async def process_next_job() -> bool:
 
 
 async def process_document(document_id: UUID) -> None:
+    blocked_status = None
     async with SessionFactory() as db:
         async with db.begin():
             document = await db.get(Document, document_id)
             if not document:
                 raise ValueError(f"Document {document_id} no longer exists")
-            document.processing_status = "processing"
-            document.extraction_status = "processing"
-            processing_job = await db.scalar(
-                select(DocumentProcessingJob).where(
-                    DocumentProcessingJob.idempotency_key == f"document:{document_id}:extract"
+            if document.malware_scan_status != "clean":
+                blocked_status = document.malware_scan_status
+                await _mark_document_scan_blocked(db, document, blocked_status)
+            else:
+                document.processing_status = "processing"
+                document.extraction_status = "processing"
+                document.retrieval_status = "pending"
+                await db.execute(
+                    update(DocumentChunk)
+                    .where(DocumentChunk.document_id == document.id)
+                    .values(is_active=False)
                 )
-            )
-            if processing_job:
-                processing_job.status = "processing"
-            storage_key = document.storage_key
-            content_type = document.content_type
+                processing_job = await db.scalar(
+                    select(DocumentProcessingJob).where(
+                        DocumentProcessingJob.idempotency_key == f"document:{document_id}:extract"
+                    )
+                )
+                if processing_job:
+                    processing_job.status = "processing"
+                storage_key = document.storage_key
+                content_type = document.content_type
 
-    extracted_text = await asyncio.to_thread(
-        extract_document_text, storage, storage_key, content_type
+    if blocked_status is not None:
+        raise DocumentScanBlockedError(
+            "Document processing requires a clean malware scan; indexing was blocked."
+        )
+
+    extracted = await asyncio.to_thread(
+        extract_document_with_provenance, storage, storage_key, content_type
     )
+    blocked_status = None
     async with SessionFactory() as db:
         async with db.begin():
             document = await db.get(Document, document_id)
             if not document:
                 raise ValueError(f"Document {document_id} no longer exists")
-            document.extracted_text = extracted_text
-            document.extracted_at = datetime.now(timezone.utc)
-            document.extraction_status = "completed"
-            document.processing_status = "completed"
-            processing_job = await db.scalar(
-                select(DocumentProcessingJob).where(
-                    DocumentProcessingJob.idempotency_key == f"document:{document_id}:extract"
+            if document.malware_scan_status != "clean":
+                blocked_status = document.malware_scan_status
+                await _mark_document_scan_blocked(db, document, blocked_status)
+            else:
+                document.extracted_text = extracted.full_text
+                document.extracted_at = datetime.now(timezone.utc)
+                document.sha256 = extracted.sha256
+                document.page_count = extracted.page_count
+                document.extraction_method = extracted.extraction_method
+                document.extraction_confidence = extracted.extraction_confidence
+                await index_case_document(db, document, extracted, settings=settings)
+                document.extraction_status = "completed"
+                document.processing_status = "completed"
+                processing_job = await db.scalar(
+                    select(DocumentProcessingJob).where(
+                        DocumentProcessingJob.idempotency_key == f"document:{document_id}:extract"
+                    )
                 )
-            )
-            if processing_job:
-                processing_job.status = "completed"
-                processing_job.error_message = None
+                if processing_job:
+                    processing_job.status = "completed"
+                    processing_job.error_message = None
+
+    if blocked_status is not None:
+        raise DocumentScanBlockedError(
+            "Document processing requires a clean malware scan; indexing was blocked."
+        )
+
+
+async def _mark_document_scan_blocked(db, document: Document, malware_status: str) -> None:
+    document.processing_status = "failed"
+    document.extraction_status = "failed"
+    document.retrieval_status = (
+        "quarantined" if malware_status in {"infected", "quarantined"} else "blocked"
+    )
+    await db.execute(
+        update(DocumentChunk)
+        .where(DocumentChunk.document_id == document.id)
+        .values(is_active=False)
+    )
+    processing_job = await db.scalar(
+        select(DocumentProcessingJob).where(
+            DocumentProcessingJob.idempotency_key
+            == f"document:{document.id}:extract"
+        )
+    )
+    if processing_job:
+        processing_job.status = "failed"
+        processing_job.error_message = "Document processing requires a clean malware scan."
 
 
 async def process_audio_briefing(briefing_id: UUID) -> None:

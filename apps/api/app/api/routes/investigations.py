@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -38,11 +39,11 @@ class NoteRequest(BaseModel):
 
 
 class EvidenceObservationRequest(BaseModel):
-    document_id: str | None = None
+    document_id: UUID | None = None
     observation: str = Field(min_length=1, max_length=20000)
 
 
-async def investigation_case(case_id: str, db: AsyncSession, user: User) -> Case:
+async def investigation_case(case_id: UUID, db: AsyncSession, user: User) -> Case:
     case = await db.get(Case, case_id)
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
@@ -56,7 +57,7 @@ def require_investigator(user: User) -> None:
 
 
 @router.get("/notes")
-async def list_notes(case_id: str, db: Db, user: CurrentUser):
+async def list_notes(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     notes = await db.scalars(
@@ -72,7 +73,7 @@ async def list_notes(case_id: str, db: Db, user: CurrentUser):
 
 
 @router.post("/notes", status_code=status.HTTP_201_CREATED)
-async def create_note(case_id: str, payload: NoteRequest, request: Request, db: Db, user: CurrentUser):
+async def create_note(case_id: UUID, payload: NoteRequest, request: Request, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     note = InvestigationNote(case_id=case.id, author_id=user.id, body=payload.body.strip())
@@ -86,7 +87,7 @@ async def create_note(case_id: str, payload: NoteRequest, request: Request, db: 
 
 
 @router.get("/evidence-observations")
-async def list_evidence_observations(case_id: str, db: Db, user: CurrentUser):
+async def list_evidence_observations(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     observations = await db.scalars(
@@ -104,7 +105,7 @@ async def list_evidence_observations(case_id: str, db: Db, user: CurrentUser):
 
 @router.post("/evidence-observations", status_code=status.HTTP_201_CREATED)
 async def add_evidence_observation(
-    case_id: str, payload: EvidenceObservationRequest, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, payload: EvidenceObservationRequest, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
@@ -133,7 +134,7 @@ async def add_evidence_observation(
 
 
 @router.post("/briefings", status_code=status.HTTP_201_CREATED)
-async def generate_briefing(case_id: str, request: Request, db: Db, user: CurrentUser):
+async def generate_briefing(case_id: UUID, request: Request, db: Db, user: CurrentUser):
     case = await db.scalar(select(Case).where(Case.id == case_id).with_for_update())
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
@@ -183,7 +184,7 @@ async def generate_briefing(case_id: str, request: Request, db: Db, user: Curren
 
 
 @router.get("/briefings")
-async def list_briefings(case_id: str, db: Db, user: CurrentUser):
+async def list_briefings(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     briefings = list(await db.scalars(
@@ -222,7 +223,7 @@ async def list_briefings(case_id: str, db: Db, user: CurrentUser):
 
 @router.post("/briefings/{briefing_id}/approve")
 async def approve_briefing(
-    case_id: str, briefing_id: str, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, briefing_id: UUID, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
@@ -246,7 +247,7 @@ async def approve_briefing(
 
 @router.post("/briefings/{briefing_id}/audio", status_code=status.HTTP_202_ACCEPTED)
 async def request_audio_briefing(
-    case_id: str, briefing_id: str, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, briefing_id: UUID, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
@@ -290,7 +291,7 @@ async def request_audio_briefing(
 
 
 @router.get("/briefings/{briefing_id}/audio")
-async def get_audio_briefing(case_id: str, briefing_id: str, db: Db, user: CurrentUser):
+async def get_audio_briefing(case_id: UUID, briefing_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     briefing = await db.scalar(
@@ -320,7 +321,7 @@ async def get_audio_briefing(case_id: str, briefing_id: str, db: Db, user: Curre
 
 
 @router.get("/briefings/{briefing_id}/audio/file")
-async def download_audio_briefing(case_id: str, briefing_id: str, db: Db, user: CurrentUser):
+async def download_audio_briefing(case_id: UUID, briefing_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     audio = await db.scalar(

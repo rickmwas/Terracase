@@ -1,11 +1,17 @@
 import asyncio
+import hashlib
 import json
-from typing import Protocol
+import math
+import re
+import time
+from typing import Protocol, TypeVar
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import Settings, get_settings
+
+TModel = TypeVar("TModel", bound=BaseModel)
 
 
 class StructuredAssessment(BaseModel):
@@ -262,6 +268,502 @@ def get_assessment_provider(
         return UnconfiguredAssessmentProvider(
             f"The configured {provider} assessment provider has no API key."
         )
+    if provider == "ollama":
+        return OllamaLLMProvider(
+            base_url=config.ollama_base_url,
+            model=config.ollama_chat_model,
+            timeout=config.ai_request_timeout_seconds,
+            max_retries=config.ai_max_retries,
+            transport=transport,
+        )
     return UnconfiguredAssessmentProvider(
-        "Set AI_PROVIDER to openai or gemini and configure its API key."
+        "Set AI_PROVIDER to ollama, openai, or gemini."
     )
+
+
+class ProviderHealthStatus(BaseModel):
+    provider: str
+    healthy: bool
+    detail: str
+    latency_ms: int | None = None
+
+
+class RerankCandidate(BaseModel):
+    chunk_id: str
+    content: str
+    base_score: float = 0.0
+
+
+class RerankResult(BaseModel):
+    chunk_id: str
+    score: float
+
+
+class LLMProvider(Protocol):
+    name: str
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.0,
+    ) -> str: ...
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        schema_model: type[TModel],
+        *,
+        system_prompt: str | None = None,
+    ) -> TModel: ...
+
+    async def health_check(self) -> ProviderHealthStatus: ...
+
+
+class EmbeddingProvider(Protocol):
+    name: str
+    model_name: str
+    dimensions: int
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]: ...
+
+    async def health_check(self) -> ProviderHealthStatus: ...
+
+
+class RerankProvider(Protocol):
+    name: str
+
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[RerankCandidate],
+        top_k: int = 5,
+    ) -> list[RerankResult]: ...
+
+
+class UnconfiguredLLMProvider:
+    name = "unconfigured"
+
+    def __init__(self, reason: str = "No LLM provider is configured.") -> None:
+        self.reason = reason
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.0,
+    ) -> str:
+        raise AssessmentProviderError(self.reason)
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        schema_model: type[TModel],
+        *,
+        system_prompt: str | None = None,
+    ) -> TModel:
+        raise AssessmentProviderError(self.reason)
+
+    async def health_check(self) -> ProviderHealthStatus:
+        return ProviderHealthStatus(provider=self.name, healthy=False, detail=self.reason)
+
+
+class OllamaLLMProvider:
+    name = "ollama"
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model: str = "llama3.1",
+        timeout: float = 20.0,
+        max_retries: int = 2,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.transport = transport
+
+    async def _post(self, path: str, payload: dict) -> dict:
+        last_error: Exception | None = None
+        url = f"{self.base_url}{path}"
+        for attempt in range(self.max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                    response = await client.post(url, json=payload)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.25 * (2**attempt))
+                    continue
+                raise AssessmentProviderError("Ollama could not be reached or timed out.") from exc
+
+            if response.status_code in {408, 429, 500, 502, 503, 504}:
+                last_error = AssessmentProviderError(f"Ollama temporary error (HTTP {response.status_code}).")
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.25 * (2**attempt))
+                    continue
+                raise last_error
+            if not response.is_success:
+                raise AssessmentProviderError(f"Ollama rejected request (HTTP {response.status_code}).")
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise AssessmentProviderError("Ollama returned invalid JSON.") from exc
+            if not isinstance(body, dict):
+                raise AssessmentProviderError("Ollama returned an unexpected response.")
+            return body
+        raise AssessmentProviderError("Ollama request failed.") from last_error
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.0,
+    ) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        body = await self._post(
+            "/api/chat",
+            {
+                "model": self.model,
+                "messages": messages,
+                "stream": False,
+                "options": {"temperature": temperature},
+            },
+        )
+        content = body.get("message", {}).get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise AssessmentProviderError("Ollama returned empty message content.")
+        return content
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        schema_model: type[TModel],
+        *,
+        system_prompt: str | None = None,
+    ) -> TModel:
+        schema_json = json.dumps(schema_model.model_json_schema())
+        full_system = (
+            (system_prompt + "\n\n" if system_prompt else "")
+            + f"Return only valid JSON conforming to this schema: {schema_json}"
+        )
+        messages = [
+            {"role": "system", "content": full_system},
+            {"role": "user", "content": prompt},
+        ]
+        body = await self._post(
+            "/api/chat",
+            {
+                "model": self.model,
+                "messages": messages,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.0},
+            },
+        )
+        content = body.get("message", {}).get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise AssessmentProviderError("Ollama returned empty structured output.")
+        try:
+            return schema_model.model_validate_json(content)
+        except ValidationError as exc:
+            raise AssessmentProviderError("Ollama structured output failed schema validation.") from exc
+
+    async def assess(self, complaint: dict) -> StructuredAssessment:
+        return await self.generate_structured(
+            json.dumps(complaint, ensure_ascii=False),
+            StructuredAssessment,
+            system_prompt=(
+                "Assess the supplied complaint for completeness. Do not decide liability, "
+                "eligibility, or an institutional outcome. Keep confidence conservative."
+            ),
+        )
+
+    async def health_check(self) -> ProviderHealthStatus:
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.get(f"{self.base_url}/api/tags")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if response.is_success:
+                return ProviderHealthStatus(
+                    provider=self.name,
+                    healthy=True,
+                    detail=f"Ollama reachable ({self.model})",
+                    latency_ms=elapsed_ms,
+                )
+            return ProviderHealthStatus(
+                provider=self.name,
+                healthy=False,
+                detail=f"Ollama returned HTTP {response.status_code}",
+                latency_ms=elapsed_ms,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            return ProviderHealthStatus(provider=self.name, healthy=False, detail=str(exc))
+
+
+class OllamaEmbeddingProvider:
+    name = "ollama"
+
+    def __init__(
+        self,
+        base_url: str = "http://localhost:11434",
+        model_name: str = "nomic-embed-text",
+        dimensions: int = 384,
+        timeout: float = 20.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self.timeout = timeout
+        self.transport = transport
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.post(
+                    f"{self.base_url}/api/embed",
+                    json={"model": self.model_name, "input": texts},
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise AssessmentProviderError("Ollama embedding service unreachable.") from exc
+        if not response.is_success:
+            raise AssessmentProviderError(f"Ollama embedding failed (HTTP {response.status_code}).")
+        body = response.json()
+        embeddings = body.get("embeddings")
+        if not isinstance(embeddings, list) or len(embeddings) != len(texts):
+            raise AssessmentProviderError("Ollama returned invalid embeddings payload.")
+        normalized: list[list[float]] = []
+        for vec in embeddings:
+            if len(vec) < self.dimensions:
+                raise AssessmentProviderError(
+                    f"Embedding dimension {len(vec)} is smaller than configured {self.dimensions}."
+                )
+            sliced = [float(v) for v in vec[: self.dimensions]]
+            norm = math.sqrt(sum(v * v for v in sliced)) or 1.0
+            normalized.append([v / norm for v in sliced])
+        return normalized
+
+    async def health_check(self) -> ProviderHealthStatus:
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.get(f"{self.base_url}/api/tags")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return ProviderHealthStatus(
+                provider=self.name,
+                healthy=response.is_success,
+                detail=f"Ollama embeddings ({self.model_name})",
+                latency_ms=elapsed_ms,
+            )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            return ProviderHealthStatus(provider=self.name, healthy=False, detail=str(exc))
+
+
+class UnconfiguredEmbeddingProvider:
+    name = "unconfigured"
+    model_name = "unconfigured"
+
+    def __init__(self, dimensions: int = 384, reason: str = "No embedding provider is configured.") -> None:
+        self.dimensions = dimensions
+        self.reason = reason
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        raise AssessmentProviderError(self.reason)
+
+    async def health_check(self) -> ProviderHealthStatus:
+        return ProviderHealthStatus(provider=self.name, healthy=False, detail=self.reason)
+
+
+class FastEmbedEmbeddingProvider:
+    """Local ONNX multilingual semantic embedding provider (no external API)."""
+
+    name = "fastembed"
+
+    def __init__(
+        self,
+        model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        dimensions: int = 384,
+    ) -> None:
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self._model = None
+
+    def _get_model(self):
+        if self._model is None:
+            from fastembed import TextEmbedding
+
+            self._model = TextEmbedding(model_name=self.model_name)
+        return self._model
+
+    def _embed_sync(self, texts: list[str], *, prefix: str = "") -> list[list[float]]:
+        model = self._get_model()
+        use_e5_prefix = "e5" in self.model_name.lower()
+        prepared = [f"{prefix}{t}" for t in texts] if (use_e5_prefix and prefix) else texts
+        vectors = list(model.embed(prepared))
+        result: list[list[float]] = []
+        for vec in vectors:
+            arr = [float(v) for v in vec.tolist()]
+            if len(arr) != self.dimensions:
+                raise AssessmentProviderError(
+                    f"FastEmbed model {self.model_name} produced {len(arr)} dims, expected {self.dimensions}."
+                )
+            norm = math.sqrt(sum(v * v for v in arr)) or 1.0
+            result.append([v / norm for v in arr])
+        return result
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return await asyncio.to_thread(self._embed_sync, texts, prefix="passage: ")
+
+    async def embed_query(self, query: str) -> list[float]:
+        [vec] = await asyncio.to_thread(self._embed_sync, [query], prefix="query: ")
+        return vec
+
+    async def health_check(self) -> ProviderHealthStatus:
+        started = time.monotonic()
+        try:
+            await self.embed_query("health check")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return ProviderHealthStatus(
+                provider=self.name,
+                healthy=True,
+                detail=f"FastEmbed ready ({self.model_name})",
+                latency_ms=elapsed_ms,
+            )
+        except Exception as exc:
+            return ProviderHealthStatus(provider=self.name, healthy=False, detail=str(exc))
+
+
+class LocalHashEmbeddingProvider:
+    """Zero-dependency deterministic n-gram hashing embedder for offline tests and fallback."""
+
+    name = "local_hash"
+    model_name = "trigram-hash-v1"
+
+    def __init__(self, dimensions: int = 384) -> None:
+        self.dimensions = dimensions
+
+    def _embed_one(self, text: str) -> list[float]:
+        vec = [0.0] * self.dimensions
+        cleaned = re.sub(r"\s+", " ", text.lower()).strip()
+        tokens = re.findall(r"[a-z0-9]+", cleaned)
+        features = list(tokens)
+        for token in tokens:
+            if len(token) >= 3:
+                features.extend(token[i : i + 3] for i in range(len(token) - 2))
+        for feat in features:
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(digest[:4], "little") % self.dimensions
+            sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+            vec[idx] += sign
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed_one(text) for text in texts]
+
+    async def health_check(self) -> ProviderHealthStatus:
+        return ProviderHealthStatus(provider=self.name, healthy=True, detail="Local deterministic embedder ready", latency_ms=0)
+
+
+class NoopRerankProvider:
+    name = "none"
+
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[RerankCandidate],
+        top_k: int = 5,
+    ) -> list[RerankResult]:
+        return [
+            RerankResult(chunk_id=c.chunk_id, score=c.base_score)
+            for c in candidates[:top_k]
+        ]
+
+
+class LexicalOverlapRerankProvider:
+    name = "lexical_overlap"
+
+    async def rerank(
+        self,
+        query: str,
+        candidates: list[RerankCandidate],
+        top_k: int = 5,
+    ) -> list[RerankResult]:
+        query_terms = set(re.findall(r"[a-z0-9]+", query.lower()))
+        scored: list[RerankResult] = []
+        for c in candidates:
+            doc_terms = set(re.findall(r"[a-z0-9]+", c.content.lower()))
+            overlap = len(query_terms & doc_terms) / max(len(query_terms), 1)
+            scored.append(RerankResult(chunk_id=c.chunk_id, score=c.base_score + 0.25 * overlap))
+        scored.sort(key=lambda item: item.score, reverse=True)
+        return scored[:top_k]
+
+
+def get_llm_provider(
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> LLMProvider:
+    config = settings or get_settings()
+    provider = config.ai_provider.strip().lower()
+    if provider == "ollama":
+        return OllamaLLMProvider(
+            base_url=config.ollama_base_url,
+            model=config.ollama_chat_model,
+            timeout=config.ai_request_timeout_seconds,
+            max_retries=config.ai_max_retries,
+            transport=transport,
+        )
+    return UnconfiguredLLMProvider("Set AI_PROVIDER=ollama for local LLM inference.")
+
+
+def get_embedding_provider(
+    settings: Settings | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> EmbeddingProvider:
+    config = settings or get_settings()
+    provider = config.ai_embedding_provider.strip().lower()
+    is_prod = config.app_env.strip().lower() in {"prod", "production"}
+    if provider == "ollama":
+        return OllamaEmbeddingProvider(
+            base_url=config.ollama_base_url,
+            model_name=config.ollama_embed_model,
+            dimensions=config.ai_embedding_dimensions,
+            timeout=config.ai_request_timeout_seconds,
+            transport=transport,
+        )
+    if provider == "fastembed":
+        return FastEmbedEmbeddingProvider(
+            model_name=config.fastembed_model,
+            dimensions=config.ai_embedding_dimensions,
+        )
+    if provider == "local_hash":
+        if is_prod:
+            raise AssessmentProviderError("Hash embeddings are not permitted in production.")
+        if config.app_env.strip().lower() not in {"test", "testing"}:
+            raise AssessmentProviderError("Hash embeddings are permitted only in tests.")
+        return LocalHashEmbeddingProvider(dimensions=config.ai_embedding_dimensions)
+    return UnconfiguredEmbeddingProvider(
+        dimensions=config.ai_embedding_dimensions,
+        reason="Set AI_EMBEDDING_PROVIDER to fastembed or ollama.",
+    )
+
+
+def get_rerank_provider(settings: Settings | None = None) -> RerankProvider:
+    config = settings or get_settings()
+    if config.ai_rerank_provider.strip().lower() == "lexical":
+        return LexicalOverlapRerankProvider()
+    return NoopRerankProvider()

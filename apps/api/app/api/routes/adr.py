@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -324,6 +325,18 @@ async def record_agreement_consent(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an involved party may consent")
         agreement.advocate_accepted = True
     if agreement.complainant_accepted and agreement.advocate_accepted and agreement.status != "accepted":
+        existing_accepted = await db.scalar(
+            select(SettlementAgreement.id).where(
+                SettlementAgreement.referral_id == referral.id,
+                SettlementAgreement.status == "accepted",
+                SettlementAgreement.id != agreement.id,
+            )
+        )
+        if existing_accepted:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another settlement agreement has already been accepted for this ADR referral",
+            )
         agreement.status = "accepted"
         referral.status = "completed"
         referral.outcome = "settled"
@@ -352,7 +365,14 @@ async def record_agreement_consent(
             description="Settlement agreement accepted by both parties",
         ))
     await record_audit(db, "settlement_consent_recorded", user.id, request, str(agreement.id))
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another settlement agreement has already been accepted for this ADR referral",
+        ) from exc
     return {
         "id": str(agreement.id),
         "complainant_accepted": agreement.complainant_accepted,
