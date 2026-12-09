@@ -30,6 +30,10 @@ async def load_case_evidence(db: AsyncSession, case: Case) -> list[CaseDocumentE
         .where(
             or_(Document.case_id == case.id, Document.complaint_id == case.complaint_id),
             Document.is_current.is_(True),
+            Document.malware_scan_status == "clean",
+            Document.processing_status == "completed",
+            Document.extraction_status == "completed",
+            Document.retrieval_status == "indexed",
         )
         .order_by(Document.created_at, Document.id)
     )

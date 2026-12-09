@@ -247,6 +247,11 @@ async def index_case_document(
     provider = embedder or get_embedding_provider(config)
     _validate_embedding_provider(provider)
 
+    if doc.malware_scan_status != "clean":
+        raise AssessmentProviderError(
+            "Case documents must pass malware scanning before they can be indexed."
+        )
+
     if not doc.is_current:
         doc.retrieval_status = "superseded"
         await db.execute(
@@ -392,11 +397,6 @@ async def semantic_search(
                 )
             )
         )
-        malware_filter = (
-            Document.malware_scan_status == "clean"
-            if config.require_malware_scan_for_indexing
-            else Document.malware_scan_status.notin_(("infected", "quarantined"))
-        )
         stmt = (
             select(DocumentChunk, Document, (1.0 - distance).label("score"))
             .join(Document, Document.id == DocumentChunk.document_id)
@@ -406,7 +406,7 @@ async def semantic_search(
                 DocumentChunk.embedding.is_not(None),
                 DocumentChunk.embedding_model == provider.model_name,
                 DocumentChunk.embedding_version == config.ai_embedding_version,
-                malware_filter,
+                Document.malware_scan_status == "clean",
                 acl_filter,
             )
             .order_by(distance)
@@ -483,12 +483,6 @@ async def lexical_search(
             )
 
     if "case_evidence" in corpora and (scopes.case_ids or scopes.complaint_ids):
-        config = get_settings()
-        malware_filter = (
-            Document.malware_scan_status == "clean"
-            if config.require_malware_scan_for_indexing
-            else Document.malware_scan_status.notin_(("infected", "quarantined"))
-        )
         rank = func.ts_rank_cd(DocumentChunk.search_tsv, ts_query)
         acl_filter = (
             DocumentChunk.case_id.in_(scopes.case_ids)
@@ -508,7 +502,7 @@ async def lexical_search(
             .where(
                 DocumentChunk.is_active.is_(True),
                 Document.is_current.is_(True),
-                malware_filter,
+                Document.malware_scan_status == "clean",
                 acl_filter,
                 text("document_chunks.search_tsv @@ websearch_to_tsquery('simple', :q)").bindparams(q=query),
             )

@@ -528,7 +528,7 @@ class VoiceCallJob(Base, UUIDMixin, TimestampMixin):
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
-    requested_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    requested_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     sessions: Mapped[list["VoiceCallSession"]] = relationship(back_populates="job")
     __table_args__ = (
         CheckConstraint("attempts >= 0 AND max_attempts > 0", name="ck_voice_call_job_attempts"),
@@ -551,7 +551,7 @@ class VoiceCallSession(Base, UUIDMixin, TimestampMixin):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     tool_results: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    job: Mapped[VoiceCallJob] = relationship(back_populates="session")
+    job: Mapped[VoiceCallJob] = relationship(back_populates="sessions")
     tool_executions: Mapped[list["VoiceToolExecution"]] = relationship(back_populates="session")
     __table_args__ = (
         CheckConstraint("state IN ('queued', 'connected', 'transfer_requested', 'completed', 'failed')", name="ck_voice_call_session_state"),

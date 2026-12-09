@@ -3,7 +3,7 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20261208_0011_case_ai_control_plane"
+revision = "20261208_0011_case_ai"
 down_revision = "20261208_0009"
 branch_labels = None
 depends_on = None

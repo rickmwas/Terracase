@@ -3,6 +3,9 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from app.api.routes.case_ai import load_case_evidence
+from app.models.base import RoleName
+from app.models.models import Case, CaseStatus, Complaint, ComplaintStatus, Document, Role, User
 from app.schemas.case_ai import (
     AnalysisFinding,
     AnalysisType,
@@ -177,3 +180,68 @@ def test_control_plane_approval_kill_switch_and_idempotency_rules():
         tool_name="case.ai.analyze",
         payload={"analysis_type": "chronology"},
     )
+
+
+@pytest.mark.asyncio
+async def test_case_ai_loads_only_clean_completed_and_indexed_current_documents(db_session):
+    role = Role(name=RoleName.COMPLAINANT, description="Complainant")
+    user = User(
+        email="case-ai-ingestion@test.local",
+        full_name="Synthetic Complainant",
+        password_hash="unused",
+        role=role,
+    )
+    db_session.add_all([role, user])
+    await db_session.flush()
+    complaint = Complaint(
+        reference="ACC-AI-INGEST-1",
+        title="Synthetic complaint",
+        description="Synthetic complaint for AI ingestion filtering.",
+        category="service",
+        status=ComplaintStatus.SUBMITTED,
+        complainant_id=user.id,
+    )
+    db_session.add(complaint)
+    await db_session.flush()
+    case = Case(
+        reference="CASE-AI-INGEST-1",
+        complaint_id=complaint.id,
+        status=CaseStatus.OPEN,
+    )
+    db_session.add(case)
+    await db_session.flush()
+
+    ready = Document(
+        case_id=case.id,
+        complaint_id=complaint.id,
+        file_name="ready.txt",
+        storage_key="synthetic/ready.txt",
+        content_type="text/plain",
+        file_size=20,
+        category="Evidence",
+        malware_scan_status="clean",
+        processing_status="completed",
+        extraction_status="completed",
+        retrieval_status="indexed",
+        extracted_text="Synthetic indexed content.",
+    )
+    blocked = Document(
+        case_id=case.id,
+        complaint_id=complaint.id,
+        file_name="unscanned.txt",
+        storage_key="synthetic/unscanned.txt",
+        content_type="text/plain",
+        file_size=21,
+        category="Evidence",
+        malware_scan_status="pending",
+        processing_status="completed",
+        extraction_status="completed",
+        retrieval_status="indexed",
+        extracted_text="Must not enter case AI.",
+    )
+    db_session.add_all([ready, blocked])
+    await db_session.flush()
+
+    evidence = await load_case_evidence(db_session, case)
+
+    assert [item.file_name for item in evidence] == ["ready.txt"]

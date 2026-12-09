@@ -40,7 +40,7 @@ from app.schemas.complaints import (
     ReviewRequest,
 )
 from app.services.reference_service import generate_case_reference, generate_complaint_reference
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import LocalDocumentStorage, reject_mismatched_upload
 from app.services.ai import AssessmentProviderError, get_assessment_provider
 from app.services.documents import DocumentExtractionError, extract_document_text as extract_stored_document_text
 
@@ -243,6 +243,7 @@ async def upload_document(
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 10 MB")
     if file.content_type not in ALLOWED_TYPES:
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported document type")
+    reject_mismatched_upload(content, file.content_type)
     if not document_type.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Document type is required")
     _, storage_key = storage.save(str(complaint.id), file.filename or "document", content)

@@ -59,10 +59,16 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
-        if self.app_env.strip().lower() not in {"prod", "production"}:
+        environment = self.app_env.strip().lower()
+        embedding_provider = self.ai_embedding_provider.strip().lower()
+        problems = []
+        if embedding_provider == "local_hash" and environment not in {"test", "testing"}:
+            problems.append("AI_EMBEDDING_PROVIDER=local_hash is only permitted in tests")
+        if environment not in {"prod", "production"}:
+            if problems:
+                raise ValueError("; ".join(problems))
             return self
 
-        problems = []
         if len(self.jwt_secret_key) < 32 or self.jwt_secret_key == "change-me-before-production":
             problems.append("JWT_SECRET_KEY must be replaced with at least 32 characters")
         if not self.auth_cookie_secure:
@@ -72,13 +78,8 @@ class Settings(BaseSettings):
             for origin in self.cors_origins
         ):
             problems.append("APP_CORS_ORIGINS must contain only explicit HTTPS origins")
-        embedding_provider = self.ai_embedding_provider.strip().lower()
-        environment = self.app_env.strip().lower()
         if embedding_provider == "local_hash":
-            if environment in {"prod", "production"}:
-                problems.append("AI_EMBEDDING_PROVIDER=local_hash is not permitted in production")
-            elif environment not in {"test", "testing"}:
-                problems.append("AI_EMBEDDING_PROVIDER=local_hash is only permitted in tests")
+            problems.append("AI_EMBEDDING_PROVIDER=local_hash is not permitted in production")
         if self.ai_embedding_dimensions != 384:
             problems.append("AI_EMBEDDING_DIMENSIONS must match the 384-dimensional vector schema")
         if problems:

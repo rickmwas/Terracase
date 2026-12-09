@@ -425,6 +425,16 @@ async def test_worker_end_to_end_ingestion_malware_and_idempotency(tmp_path, mon
         await db.commit()
 
     try:
+        async with session_factory() as db:
+            unscanned = await db.get(Document, unscanned_id)
+            assert unscanned is not None
+            with pytest.raises(AssessmentProviderError, match="pass malware scanning"):
+                await worker.index_case_document(
+                    db,
+                    unscanned,
+                    extract_bytes_with_provenance(b"unscanned evidence", "text/plain"),
+                )
+
         # Infected document is quarantined and never indexed
         with pytest.raises(worker.DocumentScanBlockedError):
             await worker.process_document(bad_id)

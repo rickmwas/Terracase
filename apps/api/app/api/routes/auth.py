@@ -231,6 +231,8 @@ async def change_password(payload: ChangePasswordRequest, request: Request, user
 
 @router.post("/password/forgot", status_code=status.HTTP_202_ACCEPTED)
 async def forgot_password(payload: ForgotPasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    import logging
+    _logger = logging.getLogger("terracase.auth")
     user = await db.scalar(select(User).where(func.lower(User.email) == payload.email.lower()))
     if user:
         raw_token = create_reset_token()
@@ -241,6 +243,36 @@ async def forgot_password(payload: ForgotPasswordRequest, request: Request, db: 
         ))
         await record_audit(db, "password_reset_requested", user.id, request, str(user.id))
         await db.commit()
+        # Build the reset URL — use the first configured CORS origin as the base URL.
+        base_url = settings.cors_origins[0].rstrip("/") if settings.cors_origins else "http://localhost:3000"
+        reset_url = f"{base_url}/reset-password?token={raw_token}"
+        subject = "Reset your TerraCase password"
+        body = (
+            f"You requested a password reset for your TerraCase account.\n\n"
+            f"Click the link below to set a new password (expires in "
+            f"{settings.password_reset_expire_minutes} minutes):\n\n"
+            f"  {reset_url}\n\n"
+            f"If you did not request this, you can safely ignore this email.\n"
+        )
+        if settings.email_provider.strip().lower() == "smtp":
+            try:
+                from app.services.email import get_email_provider, EmailDeliveryError, EmailProviderConfigurationError
+                provider = get_email_provider(settings)
+                await provider.send(user.email, subject, body)
+            except Exception as exc:
+                _logger.error(
+                    "Password reset email delivery failed for user %s: %s", user.id, exc
+                )
+                # Do not expose delivery failure to the caller (timing/enumeration risk).
+        else:
+            _logger.warning(
+                "Password reset token created for user %s but EMAIL_PROVIDER is not configured "
+                "(currently '%s'). Set EMAIL_PROVIDER=smtp and configure SMTP settings to deliver "
+                "reset emails. Reset URL (dev only): %s",
+                user.id,
+                settings.email_provider,
+                reset_url,
+            )
     return {"detail": "If the account exists, reset instructions will be sent"}
 
 
