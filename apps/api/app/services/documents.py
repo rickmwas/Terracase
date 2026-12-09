@@ -3,8 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 from io import BytesIO
+import logging
 import os
 import re
+from enum import Enum
 
 import pymupdf
 import pytesseract
@@ -14,9 +16,64 @@ from PIL import Image
 from app.core.config import get_settings
 from app.services.storage import LocalDocumentStorage
 
+logger = logging.getLogger("terracase.documents")
+
 MAX_EXTRACTED_CHARACTERS = 2_000_000
 MAX_IMAGE_PIXELS = 20_000_000
 MAX_PDF_PAGES = 50
+
+
+# ---------------------------------------------------------------------------
+# Malware scanning
+# ---------------------------------------------------------------------------
+
+class MalwareScanResult(str, Enum):
+    CLEAN    = "clean"
+    INFECTED = "infected"
+    ERROR    = "error"       # scanner unavailable — treat as blocked in production
+
+
+def scan_document(content: bytes) -> MalwareScanResult:
+    """
+    Scan file bytes for malware.
+
+    MALWARE_SCANNER=none  → always returns CLEAN (dev/test only).
+    MALWARE_SCANNER=clamav → connects to ClamAV via socket or TCP.
+        Returns INFECTED if a threat is found, ERROR if ClamAV is unreachable.
+    """
+    settings = get_settings()
+    scanner = settings.malware_scanner.strip().lower()
+
+    if scanner == "none":
+        return MalwareScanResult.CLEAN
+
+    if scanner == "clamav":
+        try:
+            import pyclamd  # type: ignore[import]
+            cd: pyclamd.ClamdNetworkSocket | pyclamd.ClamdUnixSocket
+            if settings.clamav_socket:
+                cd = pyclamd.ClamdUnixSocket(filename=settings.clamav_socket)
+            else:
+                cd = pyclamd.ClamdNetworkSocket(
+                    host=settings.clamav_host,
+                    port=settings.clamav_port,
+                )
+            # ping to check connectivity before scanning
+            if not cd.ping():
+                logger.error("ClamAV ping failed — scanner may be starting up")
+                return MalwareScanResult.ERROR
+            result = cd.scan_stream(content)
+            if result is None:
+                return MalwareScanResult.CLEAN
+            # result is a dict: {'stream': ('FOUND', 'Virus.Name')}
+            status = result.get("stream", ("OK",))[0]
+            return MalwareScanResult.INFECTED if status == "FOUND" else MalwareScanResult.CLEAN
+        except Exception as exc:
+            logger.error("Malware scan failed: %s", exc)
+            return MalwareScanResult.ERROR
+
+    logger.warning("Unknown MALWARE_SCANNER value '%s'; treating as clean", scanner)
+    return MalwareScanResult.CLEAN
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,18 @@ class Settings(BaseSettings):
     ai_max_retries: int = Field(default=2, ge=0, le=5)
     document_storage_root: str = "var/documents"
     storage_provider: str = "local"
+    # S3-compatible storage (MinIO / AWS S3 / GCS)
+    s3_bucket: str | None = None
+    s3_endpoint_url: str | None = None          # MinIO: http://minio:9000, AWS: leave None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_region: str = "us-east-1"
+    s3_presign_expiry_seconds: int = Field(default=3600, ge=60, le=86400)
+    # Malware scanning
+    malware_scanner: str = "none"               # "none" | "clamav"
+    clamav_socket: str | None = None            # e.g. "/var/run/clamav/clamd.ctl"
+    clamav_host: str = "clamav"
+    clamav_port: int = Field(default=3310, ge=1, le=65535)
     ocr_provider: str = "none"
     tesseract_cmd: str | None = None
     tesseract_data_dir: str | None = None
@@ -69,8 +81,20 @@ class Settings(BaseSettings):
                 raise ValueError("; ".join(problems))
             return self
 
-        if len(self.jwt_secret_key) < 32 or self.jwt_secret_key == "change-me-before-production":
-            problems.append("JWT_SECRET_KEY must be replaced with at least 32 characters")
+        _PLACEHOLDER_SECRETS = {
+            "change-me-before-production",
+            "change-this-in-production",
+            # docker-compose interpolation failure leaves the literal template
+            "${JWT_SECRET_KEY}",
+        }
+        if (
+            len(self.jwt_secret_key) < 32
+            or self.jwt_secret_key in _PLACEHOLDER_SECRETS
+        ):
+            problems.append(
+                "JWT_SECRET_KEY must be replaced with a securely generated secret "
+                "of at least 32 characters"
+            )
         if not self.auth_cookie_secure:
             problems.append("AUTH_COOKIE_SECURE must be true")
         if not self.cors_origins or any(
@@ -82,6 +106,11 @@ class Settings(BaseSettings):
             problems.append("AI_EMBEDDING_PROVIDER=local_hash is not permitted in production")
         if self.ai_embedding_dimensions != 384:
             problems.append("AI_EMBEDDING_DIMENSIONS must match the 384-dimensional vector schema")
+        if self.storage_provider.strip().lower() == "s3":
+            if not self.s3_bucket:
+                problems.append("S3_BUCKET must be set when STORAGE_PROVIDER=s3")
+            if not self.s3_access_key_id:
+                problems.append("S3_ACCESS_KEY_ID must be set when STORAGE_PROVIDER=s3")
         if problems:
             raise ValueError("Unsafe production configuration: " + "; ".join(problems))
         return self

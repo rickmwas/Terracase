@@ -25,11 +25,11 @@ from app.models.models import (
 from app.services.email import EmailDeliveryError, get_email_provider
 from app.services.documents import extract_document_with_provenance
 from app.services.rag import index_case_document
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import get_document_storage
 
 logger = logging.getLogger("terracase.worker")
 settings = get_settings()
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 MAX_JOB_ATTEMPTS = 3
 RETRY_BASE_DELAY_SECONDS = 1
 
@@ -236,8 +236,12 @@ async def _mark_document_scan_blocked(db, document: Document, malware_status: st
 
 
 async def process_audio_briefing(briefing_id: UUID) -> None:
-    if os.name != "nt":
-        raise RuntimeError("The local SAPI text-to-speech provider is available only on Windows.")
+    provider = settings.tts_provider.strip().lower()
+    if provider == "none":
+        raise RuntimeError(
+            "TTS_PROVIDER is not configured. "
+            "Set TTS_PROVIDER=edge_tts or TTS_PROVIDER=sapi5."
+        )
 
     async with SessionFactory() as db:
         briefing = await db.get(CaseBriefing, briefing_id)
@@ -251,9 +255,22 @@ async def process_audio_briefing(briefing_id: UUID) -> None:
         briefing_content = briefing.content
         audio_id = audio.id
 
-    output_path = Path(settings.document_storage_root) / "audio" / f"{audio_id}.wav"
+    suffix = ".mp3" if provider == "edge_tts" else ".wav"
+    output_path = Path(settings.document_storage_root) / "audio" / f"{audio_id}{suffix}"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(_synthesize_audio, briefing_content, output_path)
+
+    if provider in {"sapi", "pyttsx3", "sapi5"}:
+        if os.name != "nt":
+            raise RuntimeError(
+                "The Windows SAPI TTS provider is only available on Windows. "
+                "Set TTS_PROVIDER=edge_tts for cross-platform support."
+            )
+        await asyncio.to_thread(_synthesize_audio_sapi, briefing_content, output_path)
+    elif provider == "edge_tts":
+        await _synthesize_audio_edge(briefing_content, output_path)
+    else:
+        raise RuntimeError(f"Unknown TTS_PROVIDER value: '{provider}'")
+
     storage_key = output_path.relative_to(Path(settings.document_storage_root)).as_posix()
 
     async with SessionFactory() as db:
@@ -264,6 +281,15 @@ async def process_audio_briefing(briefing_id: UUID) -> None:
             audio.storage_key = storage_key
             audio.status = "completed"
             audio.error_message = None
+
+
+async def _synthesize_audio_edge(text: str, output_path: Path) -> None:
+    """Generate speech using edge-tts (cross-platform, free, no API key)."""
+    import edge_tts  # type: ignore[import]
+    communicate = edge_tts.Communicate(text, voice="en-US-JennyNeural")
+    await communicate.save(str(output_path))
+    if not output_path.is_file() or output_path.stat().st_size < 100:
+        raise RuntimeError("edge-tts did not produce an audio file.")
 
 
 async def process_email_notification(notification_id: UUID) -> None:
@@ -297,7 +323,7 @@ async def process_email_notification(notification_id: UUID) -> None:
             notification.last_error = None
 
 
-def _synthesize_audio(text: str, output_path: Path) -> None:
+def _synthesize_audio_sapi(text: str, output_path: Path) -> None:
     engine_instance = pyttsx3.init(driverName="sapi5")
     try:
         engine_instance.save_to_file(text, str(output_path))

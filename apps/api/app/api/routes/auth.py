@@ -35,6 +35,29 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 settings = get_settings()
 
 
+def _verify_same_origin(request: Request) -> None:
+    """
+    Reject cookie-authenticated POST requests whose Origin header points to a
+    domain not in APP_CORS_ORIGINS.
+
+    Rules:
+    - If the request carries no Origin header (e.g. a same-origin browser
+      request or a server-side call) we allow it, because there is nothing to
+      validate and browsers always attach Origin on cross-origin requests.
+    - If Origin is present and does not match any allowed origin (prefix
+      match after stripping trailing slashes) we return 403.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    allowed = {o.rstrip("/").lower() for o in settings.cors_origins}
+    if origin.rstrip("/").lower() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Request origin is not permitted",
+        )
+
+
 def user_response(user: User) -> UserResponse:
     return UserResponse(
         id=str(user.id),
@@ -174,13 +197,18 @@ async def me(user: Annotated[User, Depends(get_current_user)]):
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    _verify_same_origin(request)
     refresh_token = request.cookies.get(settings.auth_cookie_name)
     if not refresh_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session required")
     digest = token_hash(refresh_token)
     result = await db.execute(select(AuthSession).where(AuthSession.token_hash == digest))
     session = result.scalar_one_or_none()
-    if not session or session.revoked_at or session.expires_at <= datetime.now(timezone.utc):
+    if not session or session.revoked_at or (
+        session.expires_at.replace(tzinfo=timezone.utc)
+        if session.expires_at.tzinfo is None
+        else session.expires_at
+    ) <= datetime.now(timezone.utc):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session is invalid")
     user = await db.get(User, session.user_id)
     if not user or not user.is_active:
@@ -197,6 +225,7 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(request: Request, response: Response, user: Annotated[User, Depends(get_current_user)], db: AsyncSession = Depends(get_db)):
+    _verify_same_origin(request)
     refresh_token = request.cookies.get(settings.auth_cookie_name)
     if refresh_token:
         digest = token_hash(refresh_token)

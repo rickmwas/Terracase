@@ -25,13 +25,13 @@ from app.models.models import (
     User,
 )
 from app.services.case_access import require_case_access
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import get_document_storage
 
 router = APIRouter(prefix="/cases/{case_id}/investigation", tags=["Investigations"])
 Db = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 settings = get_settings()
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 
 
 class NoteRequest(BaseModel):

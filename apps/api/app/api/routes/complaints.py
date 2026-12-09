@@ -40,12 +40,12 @@ from app.schemas.complaints import (
     ReviewRequest,
 )
 from app.services.reference_service import generate_case_reference, generate_complaint_reference
-from app.services.storage import LocalDocumentStorage, reject_mismatched_upload
+from app.services.storage import get_document_storage, reject_mismatched_upload
 from app.services.ai import AssessmentProviderError, get_assessment_provider
-from app.services.documents import DocumentExtractionError, extract_document_text as extract_stored_document_text
+from app.services.documents import DocumentExtractionError, MalwareScanResult, scan_document, extract_document_text as extract_stored_document_text
 
 router = APIRouter(prefix="/complaints", tags=["Complaints"])
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 settings = get_settings()
 ALLOWED_TYPES = {
     "application/pdf",
@@ -244,6 +244,18 @@ async def upload_document(
     if file.content_type not in ALLOWED_TYPES:
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported document type")
     reject_mismatched_upload(content, file.content_type)
+    # Malware scan before persisting
+    scan_result = scan_document(content)
+    if scan_result == MalwareScanResult.INFECTED:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The uploaded file was rejected by the malware scanner.",
+        )
+    if scan_result == MalwareScanResult.ERROR:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Malware scanning is temporarily unavailable. Please try again shortly.",
+        )
     if not document_type.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Document type is required")
     _, storage_key = storage.save(str(complaint.id), file.filename or "document", content)
@@ -256,6 +268,7 @@ async def upload_document(
         category=document_type.strip(),
         processing_status="queued",
         extraction_status="queued",
+        malware_scan_status=scan_result.value,
         uploaded_by_id=user.id,
     )
     db.add(document)

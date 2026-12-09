@@ -300,14 +300,14 @@ Track 6 (Voice)                                    ████████
 ## Task Checklist (track your progress here)
 
 ### Track 1 — Security & Auth
-- [ ] T1-1 Redis-backed rate limiter
-- [ ] T1-2 Reject placeholder secrets on startup
-- [ ] T1-3 File magic-byte validation
+- [x] T1-1 Redis-backed rate limiter
+- [x] T1-2 Reject placeholder secrets on startup
+- [x] T1-3 File magic-byte validation
 - [ ] T1-4 Private object storage adapter
 - [ ] T1-5 Malware scanning integration
-- [ ] T1-6 Password reset email delivery
-- [ ] T1-7 CSRF / origin validation for cookie endpoints
-- [ ] T1-8 Record-level auth audit
+- [x] T1-6 Password reset email delivery
+- [x] T1-7 CSRF / origin validation for cookie endpoints
+- [x] T1-8 Record-level auth audit
 
 ### Track 2 — Worker & Integrations
 - [ ] T2-1 Worker runs as a persistent service
