@@ -59,3 +59,28 @@ class AnalysisRequest(BaseModel):
 
 class CaseAIAnalysisResponse(CaseAnalysisResult):
     pass
+
+
+class RetrievedChunkResponse(BaseModel):
+    chunk_id: UUID
+    corpus_type: Literal["institutional", "case_evidence"]
+    document_id: UUID
+    document_version: int
+    title_or_filename: str
+    page_number: int | None = None
+    paragraph_index: int | None = None
+    char_start: int = Field(ge=0)
+    char_end: int = Field(ge=0)
+    content: str
+    score: float
+    citation_code: str | None = None
+    case_id: UUID | None = None
+    complaint_id: UUID | None = None
+
+
+class RagSearchResponse(BaseModel):
+    query: str
+    case_id: UUID
+    results: list[RetrievedChunkResponse] = Field(default_factory=list)
+    verified: Literal[False] = False
+    generated_at: str

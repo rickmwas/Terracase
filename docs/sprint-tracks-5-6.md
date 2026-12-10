@@ -142,10 +142,10 @@ Suggested order: **R1 → R2 → R3 → R4** (RAG usable), then **V1 → V2 → 
 ## Checklist
 
 ### Wave R — RAG
-- [ ] R1 Environment + migration 0014 applied
-- [ ] R2 RAG search endpoint wired (hybrid + ACL)
-- [ ] R3 Institutional corpus seeded + ingested
-- [ ] R4 Evidence ingestion E2E on Postgres
+- [x] R1 Environment + migration 0014 applied (ports moved to 5433/6380 — host 5432 was occupied by another project)
+- [x] R2 RAG search endpoint wired (hybrid + ACL) — verified live: 5 institutional hits for "client money", 403 for out-of-scope investigator
+- [x] R3 Institutional corpus seeded + ingested (2 docs, 8 chunks, all vectorised)
+- [x] R4 Evidence ingestion E2E on Postgres — uploaded evidence doc is top-ranked case_evidence hit
 - [ ] R5 Groq-grounded triage/assessment
 - [ ] R6 Cross-case isolation tests (Postgres-marked)
 

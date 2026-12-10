@@ -236,6 +236,218 @@ class GeminiAssessmentProvider(_JsonAssessmentProvider):
         return text
 
 
+class GroqAssessmentProvider(_JsonAssessmentProvider):
+    """
+    Groq free-tier assessment provider (OpenAI-compatible API).
+
+    Endpoint: https://api.groq.com/openai/v1/chat/completions
+    Default model: llama-3.1-8b-instant (free tier: 14,400 req/day).
+    Supports JSON response format, so the shared validation path works.
+    """
+
+    name = "groq"
+    endpoint = "https://api.groq.com/openai/v1/chat/completions"
+
+    def __init__(self, api_key: str, model: str, **kwargs) -> None:
+        super().__init__(api_key=api_key, model=model, **kwargs)
+
+    def headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def request_body(self, complaint: dict) -> dict:
+        schema = json.dumps(StructuredAssessment.model_json_schema())
+        content = json.dumps(complaint, ensure_ascii=False)
+        institutional_context = complaint.get("institutional_context") or []
+        context_block = ""
+        if institutional_context:
+            cited = "\n\n".join(
+                f"[{i + 1}] ({item.get('citation_code') or 'reference'}) {item.get('content', '')[:600]}"
+                for i, item in enumerate(institutional_context)
+            )
+            context_block = (
+                "Ground your assessment in these retrieved institutional references. "
+                "Cite the reference number in explanation when relevant.\n\n" + cited + "\n\n"
+            )
+        return {
+            "model": self.model,
+            "response_format": {"type": "json_object"},
+            "temperature": 0.1,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Assess the supplied complaint for completeness. "
+                        + context_block
+                        + "Return only a JSON object conforming to this schema: "
+                        + schema
+                        + ". Do not decide liability, eligibility, or an institutional "
+                        "outcome. Use status pending only when the assessment cannot "
+                        "be made. State uncertainty in explanation and keep confidence "
+                        "conservative. This output is an unverified AI-assisted draft "
+                        "for human review."
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+        }
+
+    def response_text(self, body: dict) -> str:
+        try:
+            text = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AssessmentProviderError(
+                "Groq returned no assessment content."
+            ) from exc
+        if not isinstance(text, str) or not text.strip():
+            raise AssessmentProviderError("Groq returned no assessment content.")
+        return text
+
+
+class GroqLLMProvider:
+    """
+    Groq free-tier general LLM provider (OpenAI-compatible), for the voice
+    agent and other generate/generate_structured call sites.
+    """
+
+    name = "groq"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "llama-3.1-8b-instant",
+        timeout: float = 20.0,
+        max_retries: int = 2,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.transport = transport
+        self.endpoint = "https://api.groq.com/openai/v1/chat/completions"
+
+    async def _post(self, payload: dict) -> dict:
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                    response = await client.post(
+                        self.endpoint,
+                        headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.25 * (2**attempt))
+                    continue
+                raise AssessmentProviderError("Groq could not be reached or timed out.") from exc
+            if response.status_code in {408, 429, 500, 502, 503, 504}:
+                last_error = AssessmentProviderError(
+                    f"Groq temporary error (HTTP {response.status_code})."
+                )
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.25 * (2**attempt))
+                    continue
+                raise last_error
+            if not response.is_success:
+                raise AssessmentProviderError(
+                    f"Groq rejected request (HTTP {response.status_code})."
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise AssessmentProviderError("Groq returned invalid JSON.") from exc
+            if not isinstance(body, dict):
+                raise AssessmentProviderError("Groq returned an unexpected response.")
+            return body
+        raise AssessmentProviderError("Groq request failed.") from last_error
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_prompt: str | None = None,
+        temperature: float = 0.0,
+    ) -> str:
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        body = await self._post(
+            {"model": self.model, "messages": messages, "temperature": temperature}
+        )
+        try:
+            content = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AssessmentProviderError("Groq returned no message content.") from exc
+        if not isinstance(content, str) or not content.strip():
+            raise AssessmentProviderError("Groq returned empty message content.")
+        return content
+
+    async def generate_structured(
+        self,
+        prompt: str,
+        schema_model: type[TModel],
+        *,
+        system_prompt: str | None = None,
+    ) -> TModel:
+        schema_json = json.dumps(schema_model.model_json_schema())
+        full_system = (
+            (system_prompt + "\n\n" if system_prompt else "")
+            + f"Return only valid JSON conforming to this schema: {schema_json}"
+        )
+        body = await self._post(
+            {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": full_system},
+                    {"role": "user", "content": prompt},
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.0,
+            }
+        )
+        try:
+            content = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AssessmentProviderError("Groq returned no structured content.") from exc
+        try:
+            return schema_model.model_validate_json(content)
+        except ValidationError as exc:
+            raise AssessmentProviderError("Groq structured output failed schema validation.") from exc
+
+    async def assess(self, complaint: dict) -> StructuredAssessment:
+        return await self.generate_structured(
+            json.dumps(complaint, ensure_ascii=False),
+            StructuredAssessment,
+            system_prompt=(
+                "Assess the supplied complaint for completeness. Do not decide liability, "
+                "eligibility, or an institutional outcome. Keep confidence conservative."
+            ),
+        )
+
+    async def health_check(self) -> ProviderHealthStatus:
+        started = time.monotonic()
+        try:
+            await self.generate("Reply with the single word: ready", temperature=0.0)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            return ProviderHealthStatus(
+                provider=self.name,
+                healthy=True,
+                detail=f"Groq reachable ({self.model})",
+                latency_ms=elapsed_ms,
+            )
+        except AssessmentProviderError as exc:
+            return ProviderHealthStatus(provider=self.name, healthy=False, detail=str(exc))
+
+
 def get_assessment_provider(
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -258,6 +470,12 @@ def get_assessment_provider(
             model=config.ai_model or "gpt-4o-mini",
             **common,
         )
+    if provider == "groq" and config.ai_api_key:
+        return GroqAssessmentProvider(
+            api_key=config.ai_api_key,
+            model=config.ai_model or "llama-3.1-8b-instant",
+            **common,
+        )
     if provider in {"gemini", "google"} and config.gemini_api_key:
         return GeminiAssessmentProvider(
             api_key=config.gemini_api_key,
@@ -267,6 +485,10 @@ def get_assessment_provider(
     if provider in {"openai", "gemini", "google"}:
         return UnconfiguredAssessmentProvider(
             f"The configured {provider} assessment provider has no API key."
+        )
+    if provider == "groq":
+        return UnconfiguredAssessmentProvider(
+            "The Groq assessment provider requires AI_API_KEY (free at console.groq.com)."
         )
     if provider == "ollama":
         return OllamaLLMProvider(
@@ -727,7 +949,19 @@ def get_llm_provider(
             max_retries=config.ai_max_retries,
             transport=transport,
         )
-    return UnconfiguredLLMProvider("Set AI_PROVIDER=ollama for local LLM inference.")
+    if provider == "groq" and config.ai_api_key:
+        return GroqLLMProvider(
+            api_key=config.ai_api_key,
+            model=config.ai_model or "llama-3.1-8b-instant",
+            timeout=config.ai_request_timeout_seconds,
+            max_retries=config.ai_max_retries,
+            transport=transport,
+        )
+    if provider == "groq":
+        return UnconfiguredLLMProvider(
+            "The Groq LLM provider requires AI_API_KEY (free at console.groq.com)."
+        )
+    return UnconfiguredLLMProvider("Set AI_PROVIDER=ollama or groq for LLM inference.")
 
 
 def get_embedding_provider(

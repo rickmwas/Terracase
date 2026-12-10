@@ -19,12 +19,13 @@ from app.models.models import (
     Document,
     DocumentChunk,
     DocumentProcessingJob,
+    InstitutionalDocument,
     Notification,
     User,
 )
 from app.services.email import EmailDeliveryError, get_email_provider
-from app.services.documents import extract_document_with_provenance
-from app.services.rag import index_case_document
+from app.services.documents import extract_document_with_provenance, extract_bytes_with_provenance
+from app.services.rag import index_case_document, index_institutional_document
 from app.services.storage import get_document_storage
 
 logger = logging.getLogger("terracase.worker")
@@ -71,6 +72,8 @@ async def process_next_job() -> bool:
             await process_audio_briefing(UUID(entity_id))
         elif task_type == "email_notification":
             await process_email_notification(UUID(entity_id))
+        elif task_type == "institutional_ingest":
+            await process_institutional_document(UUID(entity_id))
         else:
             raise ValueError(f"Unsupported background task type: {task_type}")
     except Exception as exc:
@@ -131,6 +134,12 @@ async def process_next_job() -> bool:
                     if notification:
                         notification.delivery_status = "pending" if retry else "failed"
                         notification.last_error = str(exc)[:500]
+                elif task_type == "institutional_ingest":
+                    doc_uuid = _parse_uuid(entity_id)
+                    if doc_uuid:
+                        inst_doc = await db.get(InstitutionalDocument, doc_uuid)
+                        if inst_doc:
+                            inst_doc.retrieval_status = "queued" if retry else "failed"
         return True
 
     async with SessionFactory() as db:
@@ -211,6 +220,31 @@ async def process_document(document_id: UUID) -> None:
         raise DocumentScanBlockedError(
             "Document processing requires a clean malware scan; indexing was blocked."
         )
+
+
+async def process_institutional_document(document_id: UUID) -> None:
+    """
+    Ingest an InstitutionalDocument: read its stored text, chunk it, embed,
+    and write institutional_chunks. Marks retrieval_status accordingly.
+    """
+    async with SessionFactory() as db:
+        doc = await db.get(InstitutionalDocument, document_id)
+        if not doc:
+            raise ValueError(f"Institutional document {document_id} no longer exists")
+        if not doc.storage_key:
+            raise ValueError(f"Institutional document {document_id} has no stored content")
+        storage_key = doc.storage_key
+        doc_id = doc.id
+
+    content = await asyncio.to_thread(storage.read, storage_key)
+    extracted = extract_bytes_with_provenance(content, "text/plain")
+
+    async with SessionFactory() as db:
+        async with db.begin():
+            doc = await db.get(InstitutionalDocument, doc_id)
+            if not doc:
+                raise ValueError(f"Institutional document {doc_id} no longer exists")
+            await index_institutional_document(db, doc, extracted, settings=settings)
 
 
 async def _mark_document_scan_blocked(db, document: Document, malware_status: str) -> None:

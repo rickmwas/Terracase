@@ -1,0 +1,15 @@
+Advocates Complaints Commission — Complaint Handling Procedure Notes (Internal Guidance)
+
+Jurisdiction screening. Before a complaint is accepted, the registry screens whether the subject matter falls within the mandate of the Commission. Matters outside the mandate include fee disputes that are properly before the taxing master, disputes pending before the courts, and complaints against non-advocates. Where jurisdiction is unclear, the complaint should be referred for supervisory review with a short written note.
+
+Completeness assessment. A complaint is complete when it identifies the advocate, states the allegations with sufficient particularity, indicates dates or approximate dates of the conduct complained of, and is accompanied by or refers to supporting documents. Complaints lacking any of these elements should be marked incomplete and an information request issued to the complainant within seven working days.
+
+Categories of complaints. The Commission's standard categories are: professional misconduct, delay or failure to act, failure to account for client money, overcharging or fee irregularity, conflict of interest, failure to communicate, and conduct unbecoming. The registry officer assigns the primary category; a secondary category may be added where the allegations span more than one heading.
+
+Investigation workflow. Upon registration of a case, an investigator is assigned. The investigator reviews the complaint, the documents, and the advocate's response, records evidence observations, and prepares a structured finding stating a conclusion, a recommendation, and a severity rating. Minor severity findings are suitable for reprimand or referral to the tribunal without a full hearing. Major and severe findings warrant escalation.
+
+Alternative dispute resolution. Where the complaint concerns fees, delay, or communication and the parties consent, the case may be referred to ADR. Both the complainant and the advocate must consent to the referral and to the resulting settlement agreement. An accepted settlement concludes the ADR referral and creates a financial obligation recorded against the case.
+
+Financial obligations and payments. Settlement obligations are recorded in the finance register. Payments are recorded with an idempotency key to prevent duplicate posting. Refunds reduce the net collected amount. A receipt should be reconciled within one working day of the payment appearing on the channel statement.
+
+Timelines. Acknowledgement of receipt to complainant: 3 working days. Registry completeness review: 7 working days. Assignment of investigator: 10 working days. ADR session scheduling after referral: 14 working days. Case closure after settlement payment: 30 working days. Overdue cases appear on the registry overdue report.
