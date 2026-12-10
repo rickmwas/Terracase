@@ -78,6 +78,28 @@ type EvidenceObservation = {
   created_at: string;
 };
 
+type Finding = {
+  id: string;
+  case_id: string;
+  author_id: string;
+  conclusion: string;
+  recommendation: string;
+  severity: "minor" | "moderate" | "major" | "severe";
+  status: "draft" | "final";
+  created_at: string;
+};
+
+type Interview = {
+  id: string;
+  case_id: string;
+  author_id: string;
+  interviewee_name: string;
+  interviewee_role: string | null;
+  interview_at: string;
+  summary: string;
+  created_at: string;
+};
+
 type Briefing = {
   id: string;
   version: number;
@@ -127,6 +149,8 @@ export function InvestigatorCaseDetailPage() {
   const notesResource = useApiResource<InvestigationNote[]>(`${root}/investigation/notes`);
   const observationsResource = useApiResource<EvidenceObservation[]>(`${root}/investigation/evidence-observations`);
   const briefingsResource = useApiResource<Briefing[]>(`${root}/investigation/briefings`);
+  const findingsResource = useApiResource<Finding[]>(`${root}/investigation/findings`);
+  const interviewsResource = useApiResource<Interview[]>(`${root}/investigation/interviews`);
   const [note, setNote] = useState("");
   const [observation, setObservation] = useState("");
   const [observationDocument, setObservationDocument] = useState("");
@@ -136,6 +160,13 @@ export function InvestigatorCaseDetailPage() {
   const [reason, setReason] = useState("");
   const [nextStatus, setNextStatus] = useState("");
   const [referralReason, setReferralReason] = useState("");
+  const [findingConclusion, setFindingConclusion] = useState("");
+  const [findingRecommendation, setFindingRecommendation] = useState("");
+  const [findingSeverity, setFindingSeverity] = useState("moderate");
+  const [intervieweeName, setIntervieweeName] = useState("");
+  const [intervieweeRole, setIntervieweeRole] = useState("");
+  const [interviewAt, setInterviewAt] = useState("");
+  const [interviewSummary, setInterviewSummary] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionMessage, setActionMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -196,6 +227,45 @@ export function InvestigatorCaseDetailPage() {
     if (result) {
       setObservation("");
       observationsResource.reload();
+      caseResource.reload();
+    }
+  }
+
+  async function submitFinding(event: FormEvent) {
+    event.preventDefault();
+    const result = await mutate<{ id: string }>(`${root}/investigation/findings`, "POST", {
+      conclusion: findingConclusion,
+      recommendation: findingRecommendation,
+      severity: findingSeverity,
+      status: "draft",
+    });
+    if (result) {
+      setFindingConclusion("");
+      setFindingRecommendation("");
+      findingsResource.reload();
+      caseResource.reload();
+    }
+  }
+
+  async function finalizeFinding(findingId: string) {
+    const result = await mutate<{ id: string }>(`${root}/investigation/findings/${findingId}/finalize`, "POST");
+    if (result) findingsResource.reload();
+  }
+
+  async function submitInterview(event: FormEvent) {
+    event.preventDefault();
+    const result = await mutate<{ id: string }>(`${root}/investigation/interviews`, "POST", {
+      interviewee_name: intervieweeName,
+      interviewee_role: intervieweeRole || null,
+      interview_at: interviewAt ? new Date(interviewAt).toISOString() : "",
+      summary: interviewSummary,
+    });
+    if (result) {
+      setIntervieweeName("");
+      setIntervieweeRole("");
+      setInterviewAt("");
+      setInterviewSummary("");
+      interviewsResource.reload();
       caseResource.reload();
     }
   }
@@ -351,6 +421,47 @@ export function InvestigatorCaseDetailPage() {
                   </form>
                   <ResourceState loading={observationsResource.loading} error={observationsResource.error} reload={observationsResource.reload} empty={!observationsResource.data?.length} emptyText="No evidence observations recorded." />
                   {observationsResource.data?.map((item) => <div className="activity-row" key={item.id}><span><strong>{item.document_id ? documentsResource.data?.find((document) => document.id === item.document_id)?.file_name ?? "Linked document" : "General observation"}</strong><small className="preserve-lines">{item.observation}</small></span><small>{formatDate(item.created_at)}</small></div>)}
+                </Panel>
+                <Panel title="Structured findings" description="Conclusions and recommendations recorded against the investigation.">
+                  <form onSubmit={submitFinding}>
+                    <div className="field"><label htmlFor="finding-conclusion">Conclusion</label><textarea id="finding-conclusion" minLength={10} maxLength={20000} required rows={3} value={findingConclusion} onChange={(event) => setFindingConclusion(event.target.value)} /></div>
+                    <div className="field"><label htmlFor="finding-recommendation">Recommendation</label><textarea id="finding-recommendation" minLength={10} maxLength={20000} required rows={3} value={findingRecommendation} onChange={(event) => setFindingRecommendation(event.target.value)} /></div>
+                    <div className="field"><label htmlFor="finding-severity">Severity</label><select id="finding-severity" value={findingSeverity} onChange={(event) => setFindingSeverity(event.target.value)}><option value="minor">Minor</option><option value="moderate">Moderate</option><option value="major">Major</option><option value="severe">Severe</option></select></div>
+                    <button className="button button-primary" type="submit" disabled={busy || findingConclusion.trim().length < 10 || findingRecommendation.trim().length < 10}><Plus size={15} /> Record finding</button>
+                  </form>
+                  <ResourceState loading={findingsResource.loading} error={findingsResource.error} reload={findingsResource.reload} empty={!findingsResource.data?.length} emptyText="No findings recorded yet." />
+                  {findingsResource.data?.map((item) => (
+                    <div className="activity-row" key={item.id}>
+                      <span>
+                        <strong>{humanize(item.severity)} severity · {humanize(item.status)}</strong>
+                        <small className="preserve-lines"><em>Conclusion:</em> {item.conclusion}</small>
+                        <small className="preserve-lines"><em>Recommendation:</em> {item.recommendation}</small>
+                      </span>
+                      <span>
+                        {item.status === "draft" && <button className="text-button" type="button" disabled={busy} onClick={() => finalizeFinding(item.id)}>Finalize</button>}
+                        <small>{formatDate(item.created_at)}</small>
+                      </span>
+                    </div>
+                  ))}
+                </Panel>
+                <Panel title="Interview records" description="Interviews conducted as part of the investigation.">
+                  <form onSubmit={submitInterview}>
+                    <div className="field"><label htmlFor="interviewee-name">Interviewee name</label><input id="interviewee-name" maxLength={255} required value={intervieweeName} onChange={(event) => setIntervieweeName(event.target.value)} /></div>
+                    <div className="field"><label htmlFor="interviewee-role">Interviewee role (optional)</label><input id="interviewee-role" maxLength={255} value={intervieweeRole} onChange={(event) => setIntervieweeRole(event.target.value)} /></div>
+                    <div className="field"><label htmlFor="interview-at">Interview date &amp; time</label><input id="interview-at" type="datetime-local" required value={interviewAt} onChange={(event) => setInterviewAt(event.target.value)} /></div>
+                    <div className="field"><label htmlFor="interview-summary">Summary</label><textarea id="interview-summary" minLength={10} maxLength={20000} required rows={3} value={interviewSummary} onChange={(event) => setInterviewSummary(event.target.value)} /></div>
+                    <button className="button button-secondary" type="submit" disabled={busy || !intervieweeName.trim() || interviewSummary.trim().length < 10 || !interviewAt}><Plus size={15} /> Record interview</button>
+                  </form>
+                  <ResourceState loading={interviewsResource.loading} error={interviewsResource.error} reload={interviewsResource.reload} empty={!interviewsResource.data?.length} emptyText="No interviews recorded yet." />
+                  {interviewsResource.data?.map((item) => (
+                    <div className="activity-row" key={item.id}>
+                      <span>
+                        <strong>{item.interviewee_name}{item.interviewee_role ? ` — ${item.interviewee_role}` : ""}</strong>
+                        <small className="preserve-lines">{item.summary}</small>
+                      </span>
+                      <small>{formatDate(item.interview_at)}</small>
+                    </div>
+                  ))}
                 </Panel>
                 <Panel title="Case history">
                   {!caseData.activities.length ? <EmptyState title="No activity recorded" description="Recorded case activity will appear here." /> : <div className="activity-list">{caseData.activities.map((item) => <div className="activity-row" key={item.id}><span><strong>{humanize(item.type)}</strong><small>{item.description}</small></span><small>{formatDate(item.created_at)}</small></div>)}</div>}

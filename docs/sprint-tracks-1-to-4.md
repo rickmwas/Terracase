@@ -712,26 +712,26 @@ T4-2 ──────────────────────► T4-4 
 ## Checklist
 
 ### Wave A — Finish Track 1
-- [ ] T1-4 S3 storage adapter + `get_document_storage()` factory
-- [ ] T1-5 Malware scanning integration
+- [x] T1-4 S3 storage adapter + `get_document_storage()` factory
+- [x] T1-5 Malware scanning integration
 
 ### Wave B — Track 2
-- [ ] T2-1 Worker as a Docker service (Dockerfile fix + docker-compose)
-- [ ] T2-2 PDF extraction wiring verified with worker test
-- [ ] T2-3 Cross-platform TTS with edge_tts
-- [ ] T2-4 Notification email delivery end-to-end worker test
-- [ ] T2-5 `web` and `worker` services in docker-compose
+- [x] T2-1 Worker as a Docker service (Dockerfile fix + docker-compose)
+- [x] T2-2 PDF extraction wiring verified with worker test
+- [x] T2-3 Cross-platform TTS with edge_tts
+- [x] T2-4 Notification email delivery end-to-end worker test
+- [x] T2-5 `web` and `worker` services in docker-compose
 
 ### Wave C — Track 3
-- [ ] T3-1 ADR list endpoints verified + tested
-- [ ] T3-2 Complainant financials endpoint
-- [ ] T3-3 Investigator findings + interview endpoints
-- [ ] T3-4 Reports financial aggregation fix
-- [ ] T3-5 OpenAPI BearerAuth scheme
-- [ ] T3-6 Frontend portal pages wired
+- [x] T3-1 ADR list endpoints verified + tested
+- [x] T3-2 Complainant financials endpoint
+- [x] T3-3 Investigator findings + interview endpoints
+- [x] T3-4 Reports financial aggregation fix
+- [x] T3-5 OpenAPI BearerAuth scheme
+- [x] T3-6 Frontend portal pages wired
 
 ### Wave D — Track 4
-- [ ] T4-1 PostgreSQL test suite
-- [ ] T4-2 GitHub Actions CI
-- [ ] T4-3 Playwright E2E lifecycle test
-- [ ] T4-4 Branch protection (manual) + CONTRIBUTING.md
+- [x] T4-1 PostgreSQL test suite (infra existed; new tables added to TRUNCATE; CI runs `-m postgres`)
+- [x] T4-2 GitHub Actions CI (existed; Python 3.12 → 3.13 fixed)
+- [x] T4-3 Playwright E2E lifecycle test (skeleton; needs running stack to execute)
+- [ ] T4-4 Branch protection (manual — requires GitHub repo settings access)

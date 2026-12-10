@@ -331,6 +331,36 @@ class InvestigationNote(Base, UUIDMixin, TimestampMixin):
     visibility: Mapped[str] = mapped_column(String(30), default="internal", nullable=False)
 
 
+class InvestigationFinding(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "investigation_findings"
+    case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"), index=True, nullable=False)
+    author_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    conclusion: Mapped[str] = mapped_column(Text, nullable=False)
+    recommendation: Mapped[str] = mapped_column(Text, nullable=False)
+    severity: Mapped[str] = mapped_column(String(30), default="moderate", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False)
+    __table_args__ = (
+        CheckConstraint(
+            "severity IN ('minor', 'moderate', 'major', 'severe')",
+            name="ck_finding_severity",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'final')",
+            name="ck_finding_status",
+        ),
+    )
+
+
+class InterviewRecord(Base, UUIDMixin, TimestampMixin):
+    __tablename__ = "interview_records"
+    case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"), index=True, nullable=False)
+    author_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    interviewee_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    interviewee_role: Mapped[str | None] = mapped_column(String(255))
+    interview_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class EvidenceObservation(Base, UUIDMixin, TimestampMixin):
     __tablename__ = "evidence_observations"
     case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"), index=True, nullable=False)

@@ -26,6 +26,8 @@ from app.models.models import (
     Document,
     DocumentProcessingJob,
     BackgroundJob,
+    FinancialObligation,
+    FinancialTransaction,
     Notification,
     User,
 )
@@ -650,3 +652,84 @@ async def complaint_timeline(
         }
         for item in sorted(complaint.status_history, key=lambda value: value.created_at)
     ]
+
+
+@router.get("/{complaint_id}/financials")
+async def complaint_financials(
+    complaint_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """
+    Public-safe financial summary for the complainant.
+
+    Shows obligations, amounts paid, and remaining balances for the case
+    linked to this complaint. Never exposes transaction detail, internal
+    notes, or reconciliation records.
+    """
+    complaint = await get_owned_complaint(complaint_id, user, db)
+    case = complaint.case
+    if not case:
+        return {
+            "obligations": [],
+            "total_owed": "0.00",
+            "total_paid": "0.00",
+            "currency": "KES",
+        }
+
+    from sqlalchemy import case as sql_case
+    from decimal import Decimal as _Decimal
+
+    obligations = list(await db.scalars(
+        select(FinancialObligation)
+        .where(FinancialObligation.case_id == case.id)
+        .order_by(FinancialObligation.created_at)
+    ))
+    if not obligations:
+        return {
+            "obligations": [],
+            "total_owed": "0.00",
+            "total_paid": "0.00",
+            "currency": "KES",
+        }
+
+    net_expr = sql_case(
+        (FinancialTransaction.transaction_type == "payment", FinancialTransaction.amount),
+        (FinancialTransaction.transaction_type == "refund", -FinancialTransaction.amount),
+        else_=_Decimal("0.00"),
+    )
+
+    results: list[dict] = []
+    total_owed = _Decimal("0.00")
+    total_paid = _Decimal("0.00")
+    primary_currency = obligations[0].currency
+
+    for obligation in obligations:
+        net_paid = await db.scalar(
+            select(
+                func.coalesce(func.sum(net_expr), _Decimal("0.00"))
+            ).where(
+                FinancialTransaction.obligation_id == obligation.id,
+                FinancialTransaction.status == "reconciled",
+                FinancialTransaction.transaction_type.in_(("payment", "refund")),
+            )
+        )
+        paid = min(max(net_paid or _Decimal("0.00"), _Decimal("0.00")), obligation.amount)
+        total_owed += obligation.amount
+        total_paid += paid
+        results.append({
+            "id": str(obligation.id),
+            "obligation_type": obligation.obligation_type,
+            "amount": str(obligation.amount),
+            "paid": str(paid),
+            "remaining": str(obligation.amount - paid),
+            "currency": obligation.currency,
+            "status": obligation.status,
+        })
+
+    return {
+        "obligations": results,
+        "total_owed": str(total_owed),
+        "total_paid": str(total_paid),
+        "currency": primary_currency,
+    }

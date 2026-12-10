@@ -193,22 +193,22 @@ The RAG infrastructure already exists in the codebase (`rag.py`, `pgvector` migr
 ## Track 6 — Voice Agent
 *Starts after Track 2 is complete and T5-2 (document pipeline) is working.*
 
-The voice sandbox skeleton exists (`voice.py`, route, migration `0012`). These tasks make it operational with a real $0 stack.
+The voice sandbox skeleton exists (`voice.py`, route, migration `0012`). These tasks make it operational on a $0, non-simulated basis.
 
-### Voice Stack Decision: LiveKit + Africa's Talking (drop Wapzen)
+### Voice Testing Strategy — three tiers (researched 2026-12-10)
 
-**Wapzen** ([wapzen.io](https://wapzen.io)) is a no-code WhatsApp AI chatbot/calling SaaS — free to use, but it is a closed platform. You connect via QR code (WhatsApp Web protocol), not a programmatic API. It has no webhook or SDK for custom call logic, so you cannot inject TerraCase's consent flow, identity verification, or tool calls. It is not suitable here.
+**Research findings (sources: AT help center, wapzen.io):**
+- **Africa's Talking voice sandbox is not operational.** AT support states it directly: "For Voice, the sandbox is not operational" ([help center](https://help.africastalking.com/en/articles/11532610-voice-sandbox)). SMS/USSD sandbox testing runs in a web [simulator](https://simulator.africastalking.com:1517/), not on handsets. For real voice, AT issues a **live "Test Number"** on the paid live network — outbound calls bill at live rates (~KES 2.40/min Safaricom). So AT cannot provide free, real (non-simulated) voice call testing.
+- **Wapzen** ([wapzen.io](https://wapzen.io)) does offer genuinely free real WhatsApp voice calls, and its agent supports **API request tools** that can call TerraCase endpoints during calls. Limitations: WhatsApp-only (no PSTN), configured via dashboard (no code control of VAD/STT/TTS), and the agent runs on **Wapzen's OpenAI GPT backend** — case data leaves our infrastructure, which the `AI_EXTERNAL_PROCESSING_APPROVED=false` gate exists to prevent. Usable for public-safe outreach only.
+- **LiveKit WebRTC** gives real, non-simulated voice calls at $0 with full pipeline control. The complainant receives a link (in-app notification / SMS / email) and joins the call from a browser.
 
-**LiveKit** is the right choice:
-- Server is fully open source (Apache 2.0), self-hostable via Docker at $0 — [github.com/livekit/livekit](https://github.com/livekit/livekit)
-- Has a built-in SIP server (`livekit/sip` Docker image) for PSTN outbound calls
-- Python Agents SDK (`livekit-agents`) is free and wires VAD → STT → LLM → TTS into a pipeline
-- One worker handles both browser WebRTC and SIP/PSTN calls on the same code path
+**Tier plan:**
 
-**Africa's Talking** is confirmed right:
-- Free sandbox environment for all testing at [account.africastalking.com/apps/sandbox](https://account.africastalking.com/apps/sandbox) — calls to sandbox test numbers cost nothing
-- Production voice charges ~KES 2.40/min outbound (Safaricom), billed per second
-- Has a Python SDK and webhook signature verification
+| Tier | Mechanism | Cost | Real calls? | Use for |
+|---|---|---|---|---|
+| 1 | LiveKit WebRTC (browser link) | $0 | Yes | **Primary test-production calling** — full consent + verification control |
+| 2 | Wapzen WhatsApp agent | $0 | Yes (WhatsApp) | Optional outreach experiments — public-safe info only, never case evidence |
+| 3 | Africa's Talking live Test Number + LiveKit SIP | ~KES 2.40/min | Yes (PSTN) | Production phone calls when budget allows — same LiveKit agent, swap the last mile |
 
 ### $0 AI Model Stack for Voice
 
@@ -220,44 +220,46 @@ The voice sandbox skeleton exists (`voice.py`, route, migration `0012`). These t
 | **LLM** | Groq `llama-3.1-8b-instant` | Free tier: 14,400 req/day, 500K tokens/day — fast enough for voice latency |
 | **LLM fallback** | Ollama `llama3.1` self-hosted | Zero cost, runs on CPU (slow) or GPU; use when Groq free quota is exhausted |
 | **TTS** | Kokoro-82M (Apache 2.0) | 82M params, 327MB weights, runs on CPU, streams sentence-by-sentence |
-| **TTS fallback** | `edge-tts` (MIT) | Zero cost, Microsoft Edge cloud TTS called over HTTP — no API key needed |
-| **Embeddings** | FastEmbed `paraphrase-multilingual-MiniLM-L12-v2` | Already configured as default in `config.py`, fully local |
-| **RAG LLM** | Gemini Flash (free tier) | 15 RPM / 500 RPD on Flash-Lite free tier; gate with `AI_EXTERNAL_PROCESSING_APPROVED` |
-| **PSTN** | Africa's Talking sandbox → production | Sandbox free; production ~KES 2.40/min Safaricom |
+| **TTS fallback** | `edge-tts` (MIT) | Zero cost, Microsoft Edge cloud TTS over HTTP — no API key needed |
 
-Groq free tier handles about 2 hours of voice per day before hitting the daily cap. For test production that is more than enough. When you go to live production traffic, Groq paid is $0.05/1M tokens — still very cheap — or swap in self-hosted Ollama on a GPU VPS.
+Groq free tier handles about 2 hours of voice per day before hitting the daily cap — enough for test production. Beyond that, Groq paid is $0.05/1M tokens, or swap in self-hosted Ollama.
 
 ---
 
-### T6-1 — Self-hosted LiveKit server + SIP service
-**What:** Add a `livekit` service and `livekit-sip` service to `docker-compose.yml`. Use the official Docker images (`livekit/livekit-server`, `livekit/sip`). Configure a `livekit.yaml` with a generated API key/secret, localhost URL, and SIP trunk pointed at Africa's Talking SIP termination endpoint. Store LiveKit API key/secret and AT credentials in `.env`.  
-**Where:** `docker-compose.yml`, `apps/voice-agent/livekit.yaml` (create), `apps/api/app/core/config.py` (add `livekit_url`, `livekit_api_key`, `livekit_api_secret` settings)  
-**Done when:** `docker compose up livekit livekit-sip` starts both services; `lk room list` via the LiveKit CLI connects successfully against the local server.
+### T6-1 — Self-hosted LiveKit server (WebRTC-first, no SIP yet)
+**What:** Add a `livekit` service to `docker-compose.yml` using the official `livekit/livekit-server` image with a generated API key/secret. The SIP server is deferred to Tier 3. Add a `POST /api/v1/voice/rooms` endpoint that mints a LiveKit room token scoped to the complainant's voice session, so the browser link authenticates the caller.  
+**Where:** `docker-compose.yml`, `apps/voice-agent/livekit.yaml` (create), `apps/api/app/api/routes/voice.py` (room token endpoint), `apps/api/app/core/config.py` (add `livekit_url`, `livekit_api_key`, `livekit_api_secret`)  
+**Done when:** `docker compose up livekit` starts; a browser joins a room with a minted token; the room appears via the LiveKit room list API.
 
-### T6-2 — Africa's Talking SIP trunk adapter
-**What:** Replace the disabled `WapzenVoiceProvider` with an `AfricasTalkingVoiceProvider` that uses Africa's Talking Voice API for outbound call origination (REST API + SIP termination into LiveKit). Implement webhook signature verification using the AT HMAC header. Gate behind `VOICE_PROVIDER=mock|africas_talking`.  
-**Where:** `apps/api/app/services/voice.py` (add `AfricasTalkingVoiceProvider`), `apps/api/app/core/config.py` (add `voice_provider`, `africas_talking_api_key`, `africas_talking_username` settings)  
-**Done when:** Sandbox test: calling `dispatch` with AT sandbox credentials and a sandbox test number triggers an outbound call in the AT sandbox dashboard; a webhook with a tampered HMAC signature returns `403`.
-
-### T6-3 — LiveKit Agents voice pipeline
-**What:** Build `apps/voice-agent/` as a Python service using `livekit-agents`. Wire the full pipeline: Silero VAD (bundled) → Groq Whisper STT → Groq `llama-3.1-8b-instant` LLM with TerraCase tool definitions → Kokoro-82M TTS (with `edge-tts` fallback). The LLM calls the scoped `/api/v1/voice/...` FastAPI endpoints via a service JWT. Add `voice-agent` to `docker-compose.yml`.  
+### T6-2 — LiveKit Agents voice pipeline
+**What:** Build `apps/voice-agent/` using `livekit-agents`. Pipeline: Silero VAD (bundled) → Groq Whisper STT → Groq `llama-3.1-8b-instant` LLM with TerraCase tool definitions → Kokoro-82M TTS (with `edge-tts` fallback). The LLM calls scoped `/api/v1/voice/...` FastAPI endpoints via a service JWT. Browser WebRTC callers exercise the full pipeline — real audio, no simulation.  
 **Where:** `apps/voice-agent/` (create: `agent.py`, `tools.py`, `tts.py`, `Dockerfile`, `requirements.txt`), `docker-compose.yml`  
-**Done when:** A browser WebRTC test call (no PSTN needed) completes the full pipeline: speech in → Groq transcript → LLM tool call to `/api/v1/voice/status` → Kokoro TTS audio out; first audio frame under 1500ms on local hardware.
+**Done when:** A browser test call completes: speech in → Groq transcript → LLM tool call to `/api/v1/voice/status` → TTS audio out; first audio frame under 1500ms on local hardware.
 
-### T6-4 — Outbound call triggering from worker
-**What:** When the registry creates a `complaint_information_request` or ADR schedules a session, the worker enqueues a `voice_reminder` background job. Add `process_voice_reminder` to `worker.py`: check user `communication_preference == "voice"`, check Nairobi business hours, then call `VoiceOrchestrator.schedule_call` → `dispatch`.  
-**Where:** `apps/api/app/worker.py`, `apps/api/app/api/routes/registry.py` (emit job on information request), `apps/api/app/api/routes/adr.py` (emit job on session scheduling)  
-**Done when:** Scheduling an ADR session via the API results in a `voice_reminder` job in `background_jobs`; the worker calls AT sandbox and a call appears in the AT sandbox activity log within 30 seconds.
+### T6-3 — Call-link delivery from worker
+**What:** When the registry creates a `complaint_information_request` or ADR schedules a session, the worker enqueues a `voice_reminder` job. The job sends the complainant a **call link** (in-app notification; SMS/email when configured) that opens the browser voice room — instead of dialling PSTN.  
+**Where:** `apps/api/app/worker.py` (new `voice_reminder` job type), `apps/api/app/api/routes/registry.py`, `apps/api/app/api/routes/adr.py`  
+**Done when:** Scheduling an ADR session creates the job; the complainant receives a notification containing a working room link; joining connects to the voice agent.
 
-### T6-5 — Kenya DPA consent flow
-**What:** Every outbound call must play a consent disclosure before collecting data. Implement a mandatory `consent_intro` step in the LiveKit agent pipeline: play the disclosure, wait for DTMF `1` (accept) or `9` (decline) or verbal "yes"/"no". Decline → `outcome = "consent_declined"`, end call, no data collected. Accept → proceed to main flow. `consent_recorded = true` only after acceptance.  
-**Where:** `apps/voice-agent/agent.py`, `apps/api/app/services/voice.py` (`VoiceOrchestrator.dispatch`)  
-**Done when:** A test call that sends DTMF `9` logs `outcome = "consent_declined"` with no transcript data stored; DTMF `1` proceeds to status lookup.
+### T6-4 — Kenya DPA consent flow
+**What:** Every voice session must play a consent disclosure before collecting data. The agent plays the disclosure and requires a verbal "yes"/"no" (speech-verified — WebRTC callers are in a browser, DTMF not assumed). Decline → `outcome = "consent_declined"`, session ends, no data collected. `consent_recorded = true` only after acceptance. Case evidence is never sent to Groq (external) — only public-safe status fields, unless `AI_EXTERNAL_PROCESSING_APPROVED=true` is explicitly set with PII redaction.  
+**Where:** `apps/voice-agent/agent.py`, `apps/api/app/services/voice.py`  
+**Done when:** A test call answering "no" logs `consent_declined` and stores no transcript; "yes" proceeds to status lookup; external AI calls respect the approval gate.
 
-### T6-6 — Voice call audit trail
-**What:** Confirm `VoiceCallSession` captures `caller_phone_hash` (SHA-256, never the raw number), `duration_seconds`, `transcript`, and `outcome`. Add `voice_call_started` and `voice_call_completed` writes to `AuditLog` in `VoiceOrchestrator.dispatch` and when the session ends.  
-**Where:** `apps/api/app/models/models.py` (verify/add fields), `apps/api/app/services/voice.py`  
-**Done when:** After a completed call, `AuditLog` has `voice_call_started` and `voice_call_completed` rows; `VoiceCallSession` has non-null `caller_phone_hash` and `duration_seconds`; raw phone numbers are never stored anywhere.
+### T6-5 — Voice call audit trail
+**What:** Confirm `VoiceCallSession` captures `caller_phone_hash` (SHA-256, never raw number), `duration_seconds`, `transcript`, and `outcome`. Write `voice_call_started` and `voice_call_completed` to `AuditLog`.  
+**Where:** `apps/api/app/models/models.py`, `apps/api/app/services/voice.py`  
+**Done when:** After a completed browser call, `AuditLog` has both rows; `VoiceCallSession` has non-null hash and duration; raw phone numbers never stored.
+
+### T6-6 — (Optional) Wapzen WhatsApp outreach experiment
+**What:** Stand up a Wapzen agent on a dedicated WhatsApp number for reminder-style outreach only. Configure an API request tool against a purpose-built public-safe endpoint (`GET /api/v1/voice/public-status?reference=...&otp=...`) returning nothing beyond status. Never point it at case evidence. Document the DPA assessment.  
+**Where:** Wapzen dashboard (manual), `apps/api/app/api/routes/voice.py` (public-safe endpoint)  
+**Done when:** The Wapzen agent answers complaint-status queries via the public-safe endpoint with no access to confidential fields.
+
+### T6-7 — (Later, paid) PSTN via Africa's Talking
+**What:** When budget allows: request an AT live Test Number, add the `livekit/sip` service, and bridge the same LiveKit agent to the phone network. Implement `AfricasTalkingVoiceProvider` with webhook HMAC verification.  
+**Where:** `docker-compose.yml`, `apps/api/app/services/voice.py`  
+**Done when:** A real Kenyan phone number receives an outbound call routed into the same agent pipeline.
 
 ---
 
@@ -290,8 +292,8 @@ Track 6 (Voice)                                    ████████
 | OD-4 | Voice STT | Groq Whisper free tier | 7,200 audio-seconds/day free; no card needed at [console.groq.com](https://console.groq.com) |
 | OD-5 | Voice TTS | Kokoro-82M (Apache 2.0, CPU, 327MB) | Streams sentence-by-sentence; `edge-tts` as zero-config fallback |
 | OD-6 | Voice orchestrator | LiveKit self-hosted (Apache 2.0) + LiveKit Agents SDK | $0; self-hostable; handles WebRTC + SIP on same code path |
-| OD-7 | PSTN telephony | Africa's Talking (sandbox free, production ~KES 2.40/min) | Sandbox fully free for all testing |
-| OD-8 | Wapzen | ❌ Not suitable | Closed no-code SaaS, no programmatic API or webhook for custom call logic |
+| OD-7 | PSTN telephony | LiveKit WebRTC (Tier 1, $0) → AT live Test Number (Tier 3, paid) | AT voice sandbox is **not operational** (confirmed); WebRTC is free and real for test-prod |
+| OD-8 | Wapzen | ⚠️ Public-safe outreach only | Useful for free WhatsApp reminders via API tools; runs on Wapzen's GPT — never send case evidence |
 | OD-9 | SMS notifications | Africa's Talking SMS | Same account as voice; Kenya rates; sandbox free |
 | OD-10 | Payments | M-Pesa Daraja / Flutterwave | Not yet scoped; Track 7 |
 
@@ -303,32 +305,32 @@ Track 6 (Voice)                                    ████████
 - [x] T1-1 Redis-backed rate limiter
 - [x] T1-2 Reject placeholder secrets on startup
 - [x] T1-3 File magic-byte validation
-- [ ] T1-4 Private object storage adapter
-- [ ] T1-5 Malware scanning integration
+- [x] T1-4 Private object storage adapter
+- [x] T1-5 Malware scanning integration
 - [x] T1-6 Password reset email delivery
 - [x] T1-7 CSRF / origin validation for cookie endpoints
 - [x] T1-8 Record-level auth audit
 
 ### Track 2 — Worker & Integrations
-- [ ] T2-1 Worker runs as a persistent service
-- [ ] T2-2 PDF and image OCR extraction
-- [ ] T2-3 TTS audio briefing cross-platform
-- [ ] T2-4 Notification delivery end-to-end
-- [ ] T2-5 Add web and worker to docker-compose
+- [x] T2-1 Worker runs as a persistent service
+- [x] T2-2 PDF and image OCR extraction
+- [x] T2-3 TTS audio briefing cross-platform
+- [x] T2-4 Notification delivery end-to-end
+- [x] T2-5 Add web and worker to docker-compose
 
 ### Track 3 — Missing API Surface & Frontend
-- [ ] T3-1 ADR read/list endpoints
-- [ ] T3-2 Complainant portal endpoints
-- [ ] T3-3 Investigator findings and interview records
-- [ ] T3-4 Fix reports financial aggregation
-- [ ] T3-5 OpenAPI security scheme
-- [ ] T3-6 Frontend: wire missing portal pages
+- [x] T3-1 ADR read/list endpoints
+- [x] T3-2 Complainant portal endpoints
+- [x] T3-3 Investigator findings and interview records
+- [x] T3-4 Fix reports financial aggregation
+- [x] T3-5 OpenAPI security scheme
+- [x] T3-6 Frontend: wire missing portal pages
 
 ### Track 4 — Testing & CI/CD
-- [ ] T4-1 Run test suite against PostgreSQL
-- [ ] T4-2 GitHub Actions CI pipeline
-- [ ] T4-3 Playwright end-to-end tests
-- [ ] T4-4 Branch protection
+- [x] T4-1 Run test suite against PostgreSQL
+- [x] T4-2 GitHub Actions CI pipeline
+- [x] T4-3 Playwright end-to-end tests
+- [ ] T4-4 Branch protection (manual GitHub step)
 
 ### Track 5 — RAG
 - [ ] T5-1 Enable pgvector and seed institutional corpus

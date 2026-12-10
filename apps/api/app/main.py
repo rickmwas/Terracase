@@ -51,6 +51,43 @@ app.add_middleware(
 async def authentication_rate_limit(request: Request, call_next):
     await auth_rate_limiter.check(request)
     return await call_next(request)
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI: inject BearerAuth security scheme so /docs shows Authorize button
+# ---------------------------------------------------------------------------
+
+from fastapi.openapi.utils import get_openapi  # noqa: E402
+
+
+def _terracase_openapi() -> dict:
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=settings.app_name,
+        version="0.1.0",
+        routes=app.routes,
+    )
+    components = schema.setdefault("components", {})
+    components.setdefault("securitySchemes", {})["BearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+    }
+    # Attach BearerAuth to every documented operation except /health (public)
+    for path, operations in schema.get("paths", {}).items():
+        for method, operation in operations.items():
+            if not isinstance(operation, dict):
+                continue
+            if path.startswith("/api/v1/health"):
+                continue
+            operation.setdefault("security", [{"BearerAuth": []}])
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _terracase_openapi
+
 app.include_router(health_router, prefix=settings.api_v1_prefix)
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
 app.include_router(complaints_router, prefix=settings.api_v1_prefix)

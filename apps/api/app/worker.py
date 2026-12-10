@@ -242,6 +242,8 @@ async def process_audio_briefing(briefing_id: UUID) -> None:
             "TTS_PROVIDER is not configured. "
             "Set TTS_PROVIDER=edge_tts or TTS_PROVIDER=sapi5."
         )
+    if provider not in {"sapi", "pyttsx3", "sapi5", "edge_tts"}:
+        raise RuntimeError(f"Unknown TTS_PROVIDER value: '{provider}'")
 
     async with SessionFactory() as db:
         briefing = await db.get(CaseBriefing, briefing_id)
@@ -266,10 +268,9 @@ async def process_audio_briefing(briefing_id: UUID) -> None:
                 "Set TTS_PROVIDER=edge_tts for cross-platform support."
             )
         await asyncio.to_thread(_synthesize_audio_sapi, briefing_content, output_path)
-    elif provider == "edge_tts":
-        await _synthesize_audio_edge(briefing_content, output_path)
     else:
-        raise RuntimeError(f"Unknown TTS_PROVIDER value: '{provider}'")
+        # provider == "edge_tts" (only remaining valid value, validated above)
+        await _synthesize_audio_edge(briefing_content, output_path)
 
     storage_key = output_path.relative_to(Path(settings.document_storage_root)).as_posix()
 

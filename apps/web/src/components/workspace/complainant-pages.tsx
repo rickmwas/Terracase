@@ -351,6 +351,23 @@ type UploadedDocument = {
   uploaded_at: string;
 };
 
+interface ComplaintObligation {
+  id: string;
+  obligation_type: string;
+  amount: string;
+  paid: string;
+  remaining: string;
+  currency: string;
+  status: string;
+};
+
+interface ComplaintFinancials {
+  obligations: ComplaintObligation[];
+  total_owed: string;
+  total_paid: string;
+  currency: string;
+};
+
 export function ComplainantComplaintDetailPage() {
   const params = useParams<{ id: string }>();
   const { authorizedRequest } = useAuth();
@@ -359,6 +376,9 @@ export function ComplainantComplaintDetailPage() {
   const timeline = useApiResource<ComplaintTimelineEntry[]>(`${complaintPath}/timeline`);
   const assessment = useApiResource<Assessment | null>(`/api/v1/complaints/${params.id}/assessment`);
   const documentsResource = useApiResource<UploadedDocument[]>(`${complaintPath}/documents`);
+  const financials = useApiResource<ComplaintFinancials | null>(
+    complaint?.case_reference ? `${complaintPath}/financials` : null,
+  );
   const [file, setFile] = useState<File | null>(null);
   const [responseText, setResponseText] = useState("");
   const [selectedRequestId, setSelectedRequestId] = useState("");
@@ -552,6 +572,31 @@ export function ComplainantComplaintDetailPage() {
                   )}
                   {extractedText && <pre className="briefing-item preserve-lines">{extractedText.text || "No text could be extracted from this document."}</pre>}
                 </Panel>
+                {complaint.case_reference && (
+                  <Panel title="Financial summary" description="Settlement obligations and recorded payments for your case.">
+                    {financials.loading ? <LoadingState label="Loading financials" /> : financials.error ? <ErrorState message={financials.error} onRetry={financials.reload} /> : !financials.data?.obligations?.length ? (
+                      <EmptyState title="No financial obligations" description="Any settlement obligations recorded against your case will appear here." />
+                    ) : (
+                      <>
+                        <div className="detail-list">
+                          <div><dt>Total owed</dt><dd>{formatCurrency(financials.data.total_owed, financials.data.currency)}</dd></div>
+                          <div><dt>Total paid</dt><dd>{formatCurrency(financials.data.total_paid, financials.data.currency)}</dd></div>
+                        </div>
+                        <div className="file-list">{financials.data.obligations.map((item) => (
+                          <div className="file-row" key={item.id}>
+                            <span className="file-row-main">
+                              <span>
+                                <strong>{humanize(item.obligation_type)}</strong>
+                                <small>Amount {formatCurrency(item.amount, item.currency)} · Paid {formatCurrency(item.paid, item.currency)} · Remaining {formatCurrency(item.remaining, item.currency)}</small>
+                              </span>
+                            </span>
+                            <StatusBadge status={item.status} />
+                          </div>
+                        ))}</div>
+                      </>
+                    )}
+                  </Panel>
+                )}
                 <Panel title="Confidentiality">
                   <p className="muted-copy">Only information returned for your account is shown. Registry review notes and investigator materials are excluded from this page.</p>
                 </Panel>
