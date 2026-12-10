@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from fastapi.responses import Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -28,10 +29,10 @@ from app.models.models import (
     User,
 )
 from app.services.case_access import require_case_access
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import get_document_storage
 
 router = APIRouter(prefix="/cases", tags=["Case management"])
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 Db = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
@@ -62,12 +63,15 @@ class TaskCreate(BaseModel):
     due_at: datetime | None = None
 
 
-async def load_case(db: AsyncSession, case_id: UUID) -> Case:
-    case = await db.scalar(
+async def load_case(db: AsyncSession, case_id: UUID, *, for_update: bool = False) -> Case:
+    statement = (
         select(Case)
         .options(selectinload(Case.assignments), selectinload(Case.complaint))
         .where(Case.id == case_id)
     )
+    if for_update:
+        statement = statement.with_for_update()
+    case = await db.scalar(statement)
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
     return case
@@ -204,7 +208,7 @@ async def download_case_document(case_id: UUID, document_id: UUID, db: Db, user:
 async def assign_case(case_id: UUID, payload: AssignmentRequest, request: Request, db: Db, user: CurrentUser):
     if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Registry permissions required")
-    case = await load_case(db, case_id)
+    case = await load_case(db, case_id, for_update=True)
     if case.status in {CaseStatus.RESOLVED, CaseStatus.CLOSED}:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Resolved or closed cases cannot be assigned")
     assignee = await db.scalar(
@@ -229,6 +233,7 @@ async def assign_case(case_id: UUID, payload: AssignmentRequest, request: Reques
     for current in active_assignments:
         if current.user_id != assignee.id:
             current.active = False
+    await db.flush()
     if assignment:
         assignment.active = True
     else:
@@ -278,7 +283,14 @@ async def assign_case(case_id: UUID, payload: AssignmentRequest, request: Reques
         channel="in_app",
     ))
     await record_audit(db, "case_assigned", user.id, request, str(case.id))
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Case assignment conflicted with a concurrent update; please retry",
+        ) from exc
     return {"case_id": str(case.id), "assigned_to_id": str(assignee.id), "active": True}
 
 

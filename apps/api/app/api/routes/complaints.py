@@ -26,6 +26,8 @@ from app.models.models import (
     Document,
     DocumentProcessingJob,
     BackgroundJob,
+    FinancialObligation,
+    FinancialTransaction,
     Notification,
     User,
 )
@@ -40,12 +42,12 @@ from app.schemas.complaints import (
     ReviewRequest,
 )
 from app.services.reference_service import generate_case_reference, generate_complaint_reference
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import get_document_storage, reject_mismatched_upload
 from app.services.ai import AssessmentProviderError, get_assessment_provider
-from app.services.documents import DocumentExtractionError, extract_document_text as extract_stored_document_text
+from app.services.documents import DocumentExtractionError, MalwareScanResult, scan_document, extract_document_text as extract_stored_document_text
 
 router = APIRouter(prefix="/complaints", tags=["Complaints"])
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 settings = get_settings()
 ALLOWED_TYPES = {
     "application/pdf",
@@ -243,6 +245,19 @@ async def upload_document(
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds 10 MB")
     if file.content_type not in ALLOWED_TYPES:
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="Unsupported document type")
+    reject_mismatched_upload(content, file.content_type)
+    # Malware scan before persisting
+    scan_result = scan_document(content)
+    if scan_result == MalwareScanResult.INFECTED:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The uploaded file was rejected by the malware scanner.",
+        )
+    if scan_result == MalwareScanResult.ERROR:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Malware scanning is temporarily unavailable. Please try again shortly.",
+        )
     if not document_type.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Document type is required")
     _, storage_key = storage.save(str(complaint.id), file.filename or "document", content)
@@ -255,6 +270,7 @@ async def upload_document(
         category=document_type.strip(),
         processing_status="queued",
         extraction_status="queued",
+        malware_scan_status=scan_result.value,
         uploaded_by_id=user.id,
     )
     db.add(document)
@@ -546,6 +562,41 @@ async def assess_complaint(
 ):
     complaint = await get_owned_complaint(complaint_id, user, db)
     provider = get_assessment_provider()
+
+    # Retrieve institutional legal context (public knowledge, not other
+    # cases' evidence) plus this complaint's own indexed evidence, to ground
+    # the assessment. Failures here degrade gracefully — the assessment can
+    # still run ungrounded.
+    institutional_context: list[dict] = []
+    try:
+        from app.services.rag import PermittedScopes, hybrid_search
+
+        scopes = PermittedScopes(
+            allow_institutional=True,
+            case_ids=[complaint.case.id] if complaint.case else [],
+            complaint_ids=[complaint.id],
+        )
+        chunks = await hybrid_search(
+            db,
+            f"{complaint.title} {complaint.category} {complaint.description[:300]}",
+            scopes,
+            corpora=("institutional", "case_evidence"),
+            top_k=5,
+        )
+        institutional_context = [
+            {
+                "citation_code": chunk.citation_code or chunk.title_or_filename,
+                "content": chunk.content,
+                "source": chunk.corpus_type,
+            }
+            for chunk in chunks
+        ]
+    except Exception as exc:
+        import logging
+        logging.getLogger("terracase.assessment").warning(
+            "RAG grounding unavailable during assessment: %s", exc
+        )
+
     try:
         assessment_data = await provider.assess({
             "title": complaint.title,
@@ -556,6 +607,7 @@ async def assess_complaint(
             "claimed_amount": str(complaint.claimed_amount) if complaint.claimed_amount is not None else None,
             "claimed_currency": complaint.claimed_currency,
             "document_count": len(complaint.documents),
+            "institutional_context": institutional_context,
         })
     except AssessmentProviderError as exc:
         raise HTTPException(
@@ -636,3 +688,84 @@ async def complaint_timeline(
         }
         for item in sorted(complaint.status_history, key=lambda value: value.created_at)
     ]
+
+
+@router.get("/{complaint_id}/financials")
+async def complaint_financials(
+    complaint_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """
+    Public-safe financial summary for the complainant.
+
+    Shows obligations, amounts paid, and remaining balances for the case
+    linked to this complaint. Never exposes transaction detail, internal
+    notes, or reconciliation records.
+    """
+    complaint = await get_owned_complaint(complaint_id, user, db)
+    case = complaint.case
+    if not case:
+        return {
+            "obligations": [],
+            "total_owed": "0.00",
+            "total_paid": "0.00",
+            "currency": "KES",
+        }
+
+    from sqlalchemy import case as sql_case
+    from decimal import Decimal as _Decimal
+
+    obligations = list(await db.scalars(
+        select(FinancialObligation)
+        .where(FinancialObligation.case_id == case.id)
+        .order_by(FinancialObligation.created_at)
+    ))
+    if not obligations:
+        return {
+            "obligations": [],
+            "total_owed": "0.00",
+            "total_paid": "0.00",
+            "currency": "KES",
+        }
+
+    net_expr = sql_case(
+        (FinancialTransaction.transaction_type == "payment", FinancialTransaction.amount),
+        (FinancialTransaction.transaction_type == "refund", -FinancialTransaction.amount),
+        else_=_Decimal("0.00"),
+    )
+
+    results: list[dict] = []
+    total_owed = _Decimal("0.00")
+    total_paid = _Decimal("0.00")
+    primary_currency = obligations[0].currency
+
+    for obligation in obligations:
+        net_paid = await db.scalar(
+            select(
+                func.coalesce(func.sum(net_expr), _Decimal("0.00"))
+            ).where(
+                FinancialTransaction.obligation_id == obligation.id,
+                FinancialTransaction.status == "reconciled",
+                FinancialTransaction.transaction_type.in_(("payment", "refund")),
+            )
+        )
+        paid = min(max(net_paid or _Decimal("0.00"), _Decimal("0.00")), obligation.amount)
+        total_owed += obligation.amount
+        total_paid += paid
+        results.append({
+            "id": str(obligation.id),
+            "obligation_type": obligation.obligation_type,
+            "amount": str(obligation.amount),
+            "paid": str(paid),
+            "remaining": str(obligation.amount - paid),
+            "currency": obligation.currency,
+            "status": obligation.status,
+        })
+
+    return {
+        "obligations": results,
+        "total_owed": str(total_owed),
+        "total_paid": str(total_paid),
+        "currency": primary_currency,
+    }

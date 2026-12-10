@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -264,6 +265,36 @@ async def schedule_session(
     db.add(session)
     await record_audit(db, "adr_session_scheduled", user.id, request, str(referral.id))
     await db.commit()
+    # Queue a voice reminder for the complainant if they prefer voice calls
+    case = await db.get(Case, referral.case_id)
+    if case:
+        complaint = await db.get(Complaint, case.complaint_id)
+        if complaint and getattr(complaint, "preferred_communication", None) == "voice":
+            from app.models.models import VoiceCallJob as _VCJ, BackgroundJob as _BJ
+            import datetime as _dt
+            voice_job = _VCJ(
+                idempotency_key=f"adr_session:{session.id}",
+                purpose="attendance_reminder",
+                reference=complaint.reference,
+                case_status="adr",
+                communication_preference="voice",
+                contact_consent=True,
+                is_synthetic=False,
+                status="queued",
+                scheduled_at=_dt.datetime.now(_dt.timezone.utc),
+                max_attempts=3,
+                requested_by_id=complaint.complainant_id,
+            )
+            db.add(voice_job)
+            await db.flush()
+            db.add(_BJ(
+                task_type="voice_reminder",
+                entity_type="voice_call_job",
+                entity_id=str(voice_job.id),
+                status="queued",
+                idempotency_key=f"voice_remind_adr:{session.id}",
+            ))
+            await db.commit()
     return {"id": str(session.id), "referral_id": str(referral.id), "scheduled_at": session.scheduled_at.isoformat()}
 
 
@@ -324,6 +355,18 @@ async def record_agreement_consent(
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an involved party may consent")
         agreement.advocate_accepted = True
     if agreement.complainant_accepted and agreement.advocate_accepted and agreement.status != "accepted":
+        existing_accepted = await db.scalar(
+            select(SettlementAgreement.id).where(
+                SettlementAgreement.referral_id == referral.id,
+                SettlementAgreement.status == "accepted",
+                SettlementAgreement.id != agreement.id,
+            )
+        )
+        if existing_accepted:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another settlement agreement has already been accepted for this ADR referral",
+            )
         agreement.status = "accepted"
         referral.status = "completed"
         referral.outcome = "settled"
@@ -352,7 +395,14 @@ async def record_agreement_consent(
             description="Settlement agreement accepted by both parties",
         ))
     await record_audit(db, "settlement_consent_recorded", user.id, request, str(agreement.id))
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another settlement agreement has already been accepted for this ADR referral",
+        ) from exc
     return {
         "id": str(agreement.id),
         "complainant_accepted": agreement.complainant_accepted,

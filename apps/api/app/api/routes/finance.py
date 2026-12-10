@@ -69,6 +69,15 @@ def require_finance_role(user: User) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Financial records access required")
 
 
+async def _require_finance_case_access(db: AsyncSession, case_id: UUID, user: User) -> Case:
+    """Verify the case exists and the user holds a finance role. Admin sees all cases."""
+    require_finance_role(user)
+    case = await db.get(Case, case_id)
+    if not case:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
+    return case
+
+
 def net_transaction_amount():
     return case(
         (FinancialTransaction.transaction_type == "payment", FinancialTransaction.amount),
@@ -79,7 +88,7 @@ def net_transaction_amount():
 
 @router.get("/cases/{case_id}/obligations")
 async def list_obligations(case_id: UUID, db: Db, user: CurrentUser):
-    require_finance_role(user)
+    await _require_finance_case_access(db, case_id, user)
     obligations = await db.scalars(
         select(FinancialObligation).where(FinancialObligation.case_id == case_id).order_by(FinancialObligation.created_at)
     )
@@ -118,6 +127,8 @@ async def create_instalment(
     )
     if not obligation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Financial obligation not found")
+    # Verify the obligation's case exists (access is role-wide for finance officers)
+    await _require_finance_case_access(db, obligation.case_id, user)
     total = await db.scalar(select(func.coalesce(func.sum(Instalment.amount), 0)).where(
         Instalment.obligation_id == obligation.id
     ))
@@ -134,7 +145,7 @@ async def create_instalment(
 async def record_transaction(
     payload: TransactionCreate, request: Request, db: Db, user: CurrentUser
 ):
-    require_finance_role(user)
+    await _require_finance_case_access(db, payload.case_id, user)
     existing = await db.scalar(select(FinancialTransaction).where(
         FinancialTransaction.idempotency_key == payload.idempotency_key
     ))
@@ -158,9 +169,7 @@ async def record_transaction(
         if not same:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Idempotency key was already used with different transaction data")
         return {"id": str(existing.id), "status": existing.status, "replayed": True}
-    case = await db.get(Case, payload.case_id)
-    if not case:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
+    # Case existence already verified by _require_finance_case_access above.
     duplicate_reference = await db.scalar(select(FinancialTransaction.id).where(
         FinancialTransaction.transaction_reference == payload.transaction_reference.strip()
     ))

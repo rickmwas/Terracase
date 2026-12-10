@@ -35,6 +35,29 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 settings = get_settings()
 
 
+def _verify_same_origin(request: Request) -> None:
+    """
+    Reject cookie-authenticated POST requests whose Origin header points to a
+    domain not in APP_CORS_ORIGINS.
+
+    Rules:
+    - If the request carries no Origin header (e.g. a same-origin browser
+      request or a server-side call) we allow it, because there is nothing to
+      validate and browsers always attach Origin on cross-origin requests.
+    - If Origin is present and does not match any allowed origin (prefix
+      match after stripping trailing slashes) we return 403.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    allowed = {o.rstrip("/").lower() for o in settings.cors_origins}
+    if origin.rstrip("/").lower() not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Request origin is not permitted",
+        )
+
+
 def user_response(user: User) -> UserResponse:
     return UserResponse(
         id=str(user.id),
@@ -83,8 +106,12 @@ async def get_current_user(
         )
     except JWTError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
+    try:
+        user_id = UUID(str(payload.get("sub", "")))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token") from exc
     result = await db.execute(
-        select(User).options(selectinload(User.role)).where(User.id == payload["sub"])
+        select(User).options(selectinload(User.role)).where(User.id == user_id)
     )
     user = result.scalar_one_or_none()
     if not user or not user.is_active:
@@ -170,13 +197,18 @@ async def me(user: Annotated[User, Depends(get_current_user)]):
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    _verify_same_origin(request)
     refresh_token = request.cookies.get(settings.auth_cookie_name)
     if not refresh_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session required")
     digest = token_hash(refresh_token)
     result = await db.execute(select(AuthSession).where(AuthSession.token_hash == digest))
     session = result.scalar_one_or_none()
-    if not session or session.revoked_at or session.expires_at <= datetime.now(timezone.utc):
+    if not session or session.revoked_at or (
+        session.expires_at.replace(tzinfo=timezone.utc)
+        if session.expires_at.tzinfo is None
+        else session.expires_at
+    ) <= datetime.now(timezone.utc):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session is invalid")
     user = await db.get(User, session.user_id)
     if not user or not user.is_active:
@@ -193,6 +225,7 @@ async def refresh(request: Request, response: Response, db: AsyncSession = Depen
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout(request: Request, response: Response, user: Annotated[User, Depends(get_current_user)], db: AsyncSession = Depends(get_db)):
+    _verify_same_origin(request)
     refresh_token = request.cookies.get(settings.auth_cookie_name)
     if refresh_token:
         digest = token_hash(refresh_token)
@@ -227,6 +260,8 @@ async def change_password(payload: ChangePasswordRequest, request: Request, user
 
 @router.post("/password/forgot", status_code=status.HTTP_202_ACCEPTED)
 async def forgot_password(payload: ForgotPasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    import logging
+    _logger = logging.getLogger("terracase.auth")
     user = await db.scalar(select(User).where(func.lower(User.email) == payload.email.lower()))
     if user:
         raw_token = create_reset_token()
@@ -237,6 +272,36 @@ async def forgot_password(payload: ForgotPasswordRequest, request: Request, db: 
         ))
         await record_audit(db, "password_reset_requested", user.id, request, str(user.id))
         await db.commit()
+        # Build the reset URL — use the first configured CORS origin as the base URL.
+        base_url = settings.cors_origins[0].rstrip("/") if settings.cors_origins else "http://localhost:3000"
+        reset_url = f"{base_url}/reset-password?token={raw_token}"
+        subject = "Reset your TerraCase password"
+        body = (
+            f"You requested a password reset for your TerraCase account.\n\n"
+            f"Click the link below to set a new password (expires in "
+            f"{settings.password_reset_expire_minutes} minutes):\n\n"
+            f"  {reset_url}\n\n"
+            f"If you did not request this, you can safely ignore this email.\n"
+        )
+        if settings.email_provider.strip().lower() == "smtp":
+            try:
+                from app.services.email import get_email_provider, EmailDeliveryError, EmailProviderConfigurationError
+                provider = get_email_provider(settings)
+                await provider.send(user.email, subject, body)
+            except Exception as exc:
+                _logger.error(
+                    "Password reset email delivery failed for user %s: %s", user.id, exc
+                )
+                # Do not expose delivery failure to the caller (timing/enumeration risk).
+        else:
+            _logger.warning(
+                "Password reset token created for user %s but EMAIL_PROVIDER is not configured "
+                "(currently '%s'). Set EMAIL_PROVIDER=smtp and configure SMTP settings to deliver "
+                "reset emails. Reset URL (dev only): %s",
+                user.id,
+                settings.email_provider,
+                reset_url,
+            )
     return {"detail": "If the account exists, reset instructions will be sent"}
 
 

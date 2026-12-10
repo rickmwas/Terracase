@@ -1,8 +1,9 @@
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import case as sql_case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes.auth import get_current_user
@@ -19,6 +20,20 @@ from app.models.models import (
 router = APIRouter(prefix="/reports", tags=["Analytics and reporting"])
 Db = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+_NET_EXPR = sql_case(
+    (FinancialTransaction.transaction_type == "payment", FinancialTransaction.amount),
+    (FinancialTransaction.transaction_type == "refund", -FinancialTransaction.amount),
+    else_=Decimal("0.00"),
+)
+_PAYMENTS_EXPR = sql_case(
+    (FinancialTransaction.transaction_type == "payment", FinancialTransaction.amount),
+    else_=Decimal("0.00"),
+)
+_REFUNDS_EXPR = sql_case(
+    (FinancialTransaction.transaction_type == "refund", FinancialTransaction.amount),
+    else_=Decimal("0.00"),
+)
 
 
 @router.get("/overview")
@@ -37,17 +52,28 @@ async def overview(db: Db, user: CurrentUser):
         Case.status.not_in((CaseStatus.RESOLVED, CaseStatus.CLOSED)),
     ))
     money = await db.execute(
-        select(FinancialTransaction.currency, FinancialTransaction.status, func.sum(FinancialTransaction.amount))
-        .group_by(FinancialTransaction.currency, FinancialTransaction.status)
+        select(
+            FinancialTransaction.currency,
+            func.sum(_NET_EXPR).label("net_collected"),
+            func.sum(_PAYMENTS_EXPR).label("gross_payments"),
+            func.sum(_REFUNDS_EXPR).label("total_refunds"),
+        )
+        .where(FinancialTransaction.status == "reconciled")
+        .group_by(FinancialTransaction.currency)
     )
     return {
         "complaints_by_status": {status.value: count for status, count in complaint_counts},
         "cases_by_status": {status.value: count for status, count in case_counts},
         "complaints_last_30_days": recent or 0,
         "overdue_cases": overdue or 0,
-        "transactions_by_currency_and_status": [
-            {"currency": currency, "status": state, "amount": str(amount or 0)}
-            for currency, state, amount in money
+        "financials_by_currency": [
+            {
+                "currency": currency,
+                "net_collected": str(net or 0),
+                "gross_payments": str(payments or 0),
+                "total_refunds": str(refunds or 0),
+            }
+            for currency, net, payments, refunds in money
         ],
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }

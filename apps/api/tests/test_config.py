@@ -16,6 +16,7 @@ def test_production_settings_accept_secure_cookie_jwt_and_origins():
         jwt_secret_key="a" * 32,
         auth_cookie_secure=True,
         app_cors_origins="https://terracase.example",
+        voice_service_secret="secure-voice-service-secret-32chars",
     )
 
     assert settings.app_env == "production"

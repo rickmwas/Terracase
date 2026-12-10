@@ -1,12 +1,12 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: terracase
       POSTGRES_USER: terracase
       POSTGRES_PASSWORD: terracase
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +18,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "6380:6379"
 
   api:
     build:
@@ -26,13 +26,108 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://terracase:terracase@postgres:5432/terracase
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET_KEY: change-this-in-production
-      APP_CORS_ORIGINS: http://localhost:3000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set — never use the default in production}
+      APP_ENV: ${APP_ENV:-development}
+      APP_CORS_ORIGINS: ${APP_CORS_ORIGINS:-http://localhost:3000}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      MALWARE_SCANNER: ${MALWARE_SCANNER:-none}
+      TTS_PROVIDER: ${TTS_PROVIDER:-none}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-none}
     ports:
       - "8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./apps/api
+    command: python -m app.worker
+    environment:
+      DATABASE_URL: postgresql+asyncpg://terracase:terracase@postgres:5432/terracase
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set}
+      APP_ENV: ${APP_ENV:-development}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      MALWARE_SCANNER: ${MALWARE_SCANNER:-none}
+      TTS_PROVIDER: ${TTS_PROVIDER:-none}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-none}
+      EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:-}
+      EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
+      EMAIL_SMTP_USERNAME: ${EMAIL_SMTP_USERNAME:-}
+      EMAIL_SMTP_PASSWORD: ${EMAIL_SMTP_PASSWORD:-}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  # ClamAV antivirus — only started when you run:
+  #   docker compose --profile clamav up
+  # Set MALWARE_SCANNER=clamav and CLAMAV_HOST=clamav to enable scanning.
+  clamav:
+    image: clamav/clamav:stable
+    profiles: [clamav]
+    ports:
+      - "3310:3310"
+    volumes:
+      - clamav_data:/var/lib/clamav
+
+  web:
+    build:
+      context: ./apps/web
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+
+  # LiveKit WebRTC server — required for browser voice calls
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit/livekit.yaml
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50020:50000-50020/udp"
+    volumes:
+      - ./apps/voice-agent/livekit.yaml:/etc/livekit/livekit.yaml:ro
+    environment:
+      # Override the keys in the YAML at runtime.
+      # Format: "KEY: SECRET" (space after colon is required by LiveKit)
+      LIVEKIT_KEYS: "terracase: ${LIVEKIT_API_SECRET:-change-livekit-secret}"
+    restart: unless-stopped
+
+  # Voice agent worker — connects to LiveKit and handles calls
+  voice-agent:
+    build:
+      context: ./apps/voice-agent
+    environment:
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_API_KEY: terracase
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-change-livekit-secret}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      TERRACASE_API_URL: http://api:8000
+      VOICE_SERVICE_SECRET: ${VOICE_SERVICE_SECRET:-change-voice-service-secret}
+      KOKORO_BASE_URL: ${KOKORO_BASE_URL:-http://kokoro:8880/v1}
+    depends_on:
+      - livekit
+      - api
+    restart: unless-stopped
+
+  # Kokoro-FastAPI TTS sidecar — only started with: docker compose --profile kokoro up
+  kokoro:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:v0.2.1
+    profiles: [kokoro]
+    ports:
+      - "8880:8880"
+    restart: unless-stopped
 
 volumes:
   postgres_data:
+  clamav_data:

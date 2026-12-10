@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi.responses import Response
@@ -20,17 +21,19 @@ from app.models.models import (
     Complaint,
     Document,
     EvidenceObservation,
+    InvestigationFinding,
     InvestigationNote,
+    InterviewRecord,
     User,
 )
 from app.services.case_access import require_case_access
-from app.services.storage import LocalDocumentStorage
+from app.services.storage import get_document_storage
 
 router = APIRouter(prefix="/cases/{case_id}/investigation", tags=["Investigations"])
 Db = Annotated[AsyncSession, Depends(get_db)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 settings = get_settings()
-storage = LocalDocumentStorage()
+storage = get_document_storage()
 
 
 class NoteRequest(BaseModel):
@@ -38,11 +41,11 @@ class NoteRequest(BaseModel):
 
 
 class EvidenceObservationRequest(BaseModel):
-    document_id: str | None = None
+    document_id: UUID | None = None
     observation: str = Field(min_length=1, max_length=20000)
 
 
-async def investigation_case(case_id: str, db: AsyncSession, user: User) -> Case:
+async def investigation_case(case_id: UUID, db: AsyncSession, user: User) -> Case:
     case = await db.get(Case, case_id)
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
@@ -56,7 +59,7 @@ def require_investigator(user: User) -> None:
 
 
 @router.get("/notes")
-async def list_notes(case_id: str, db: Db, user: CurrentUser):
+async def list_notes(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     notes = await db.scalars(
@@ -72,7 +75,7 @@ async def list_notes(case_id: str, db: Db, user: CurrentUser):
 
 
 @router.post("/notes", status_code=status.HTTP_201_CREATED)
-async def create_note(case_id: str, payload: NoteRequest, request: Request, db: Db, user: CurrentUser):
+async def create_note(case_id: UUID, payload: NoteRequest, request: Request, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     note = InvestigationNote(case_id=case.id, author_id=user.id, body=payload.body.strip())
@@ -86,7 +89,7 @@ async def create_note(case_id: str, payload: NoteRequest, request: Request, db: 
 
 
 @router.get("/evidence-observations")
-async def list_evidence_observations(case_id: str, db: Db, user: CurrentUser):
+async def list_evidence_observations(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     observations = await db.scalars(
@@ -104,7 +107,7 @@ async def list_evidence_observations(case_id: str, db: Db, user: CurrentUser):
 
 @router.post("/evidence-observations", status_code=status.HTTP_201_CREATED)
 async def add_evidence_observation(
-    case_id: str, payload: EvidenceObservationRequest, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, payload: EvidenceObservationRequest, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
@@ -133,7 +136,7 @@ async def add_evidence_observation(
 
 
 @router.post("/briefings", status_code=status.HTTP_201_CREATED)
-async def generate_briefing(case_id: str, request: Request, db: Db, user: CurrentUser):
+async def generate_briefing(case_id: UUID, request: Request, db: Db, user: CurrentUser):
     case = await db.scalar(select(Case).where(Case.id == case_id).with_for_update())
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
@@ -183,7 +186,7 @@ async def generate_briefing(case_id: str, request: Request, db: Db, user: Curren
 
 
 @router.get("/briefings")
-async def list_briefings(case_id: str, db: Db, user: CurrentUser):
+async def list_briefings(case_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     briefings = list(await db.scalars(
@@ -222,7 +225,7 @@ async def list_briefings(case_id: str, db: Db, user: CurrentUser):
 
 @router.post("/briefings/{briefing_id}/approve")
 async def approve_briefing(
-    case_id: str, briefing_id: str, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, briefing_id: UUID, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
@@ -246,7 +249,7 @@ async def approve_briefing(
 
 @router.post("/briefings/{briefing_id}/audio", status_code=status.HTTP_202_ACCEPTED)
 async def request_audio_briefing(
-    case_id: str, briefing_id: str, request: Request, db: Db, user: CurrentUser
+    case_id: UUID, briefing_id: UUID, request: Request, db: Db, user: CurrentUser
 ):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
@@ -290,7 +293,7 @@ async def request_audio_briefing(
 
 
 @router.get("/briefings/{briefing_id}/audio")
-async def get_audio_briefing(case_id: str, briefing_id: str, db: Db, user: CurrentUser):
+async def get_audio_briefing(case_id: UUID, briefing_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     briefing = await db.scalar(
@@ -320,7 +323,7 @@ async def get_audio_briefing(case_id: str, briefing_id: str, db: Db, user: Curre
 
 
 @router.get("/briefings/{briefing_id}/audio/file")
-async def download_audio_briefing(case_id: str, briefing_id: str, db: Db, user: CurrentUser):
+async def download_audio_briefing(case_id: UUID, briefing_id: UUID, db: Db, user: CurrentUser):
     case = await investigation_case(case_id, db, user)
     require_investigator(user)
     audio = await db.scalar(
@@ -347,3 +350,169 @@ async def download_audio_briefing(case_id: str, briefing_id: str, db: Db, user: 
         media_type="audio/wav",
         headers={"Content-Disposition": f'attachment; filename="case-briefing-{briefing_id}.wav"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Structured findings
+# ---------------------------------------------------------------------------
+
+class FindingRequest(BaseModel):
+    conclusion: str = Field(min_length=10, max_length=20000)
+    recommendation: str = Field(min_length=10, max_length=20000)
+    severity: Literal["minor", "moderate", "major", "severe"] = "moderate"
+    status: Literal["draft", "final"] = "draft"
+
+
+class InterviewRequest(BaseModel):
+    interviewee_name: str = Field(min_length=1, max_length=255)
+    interviewee_role: str | None = Field(default=None, max_length=255)
+    interview_at: datetime
+    summary: str = Field(min_length=10, max_length=20000)
+
+    @field_validator("interview_at")
+    @classmethod
+    def require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("interview_at must include a timezone")
+        return value.astimezone(timezone.utc)
+
+
+@router.get("/findings")
+async def list_findings(case_id: UUID, db: Db, user: CurrentUser):
+    case = await investigation_case(case_id, db, user)
+    require_investigator(user)
+    findings = await db.scalars(
+        select(InvestigationFinding)
+        .where(InvestigationFinding.case_id == case.id)
+        .order_by(InvestigationFinding.created_at.desc())
+    )
+    return [
+        {
+            "id": str(item.id),
+            "case_id": str(item.case_id),
+            "author_id": str(item.author_id),
+            "conclusion": item.conclusion,
+            "recommendation": item.recommendation,
+            "severity": item.severity,
+            "status": item.status,
+            "created_at": item.created_at.isoformat(),
+        }
+        for item in findings
+    ]
+
+
+@router.post("/findings", status_code=status.HTTP_201_CREATED)
+async def create_finding(
+    case_id: UUID, payload: FindingRequest, request: Request, db: Db, user: CurrentUser
+):
+    case = await investigation_case(case_id, db, user)
+    require_investigator(user)
+    finding = InvestigationFinding(
+        case_id=case.id,
+        author_id=user.id,
+        conclusion=payload.conclusion.strip(),
+        recommendation=payload.recommendation.strip(),
+        severity=payload.severity,
+        status=payload.status,
+    )
+    db.add(finding)
+    db.add(CaseActivity(
+        case_id=case.id,
+        actor_id=user.id,
+        activity_type="finding_recorded",
+        description=f"Finding recorded ({payload.severity}, {payload.status})",
+    ))
+    await db.flush()
+    await record_audit(db, "investigation_finding_created", user.id, request, str(finding.id))
+    await db.commit()
+    await db.refresh(finding)
+    return {
+        "id": str(finding.id),
+        "case_id": str(case.id),
+        "severity": finding.severity,
+        "status": finding.status,
+        "created_at": finding.created_at.isoformat(),
+    }
+
+
+@router.post("/findings/{finding_id}/finalize", status_code=status.HTTP_200_OK)
+async def finalize_finding(
+    case_id: UUID, finding_id: UUID, request: Request, db: Db, user: CurrentUser
+):
+    case = await investigation_case(case_id, db, user)
+    require_investigator(user)
+    finding = await db.scalar(
+        select(InvestigationFinding).where(
+            InvestigationFinding.id == finding_id,
+            InvestigationFinding.case_id == case.id,
+        )
+    )
+    if not finding:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Finding not found")
+    if finding.status == "final":
+        return {"id": str(finding.id), "status": "final", "replayed": True}
+    finding.status = "final"
+    await record_audit(db, "investigation_finding_finalized", user.id, request, str(finding.id))
+    await db.commit()
+    return {"id": str(finding.id), "status": "final"}
+
+
+# ---------------------------------------------------------------------------
+# Interview records
+# ---------------------------------------------------------------------------
+
+@router.get("/interviews")
+async def list_interviews(case_id: UUID, db: Db, user: CurrentUser):
+    case = await investigation_case(case_id, db, user)
+    require_investigator(user)
+    interviews = await db.scalars(
+        select(InterviewRecord)
+        .where(InterviewRecord.case_id == case.id)
+        .order_by(InterviewRecord.interview_at.desc())
+    )
+    return [
+        {
+            "id": str(item.id),
+            "case_id": str(item.case_id),
+            "author_id": str(item.author_id),
+            "interviewee_name": item.interviewee_name,
+            "interviewee_role": item.interviewee_role,
+            "interview_at": item.interview_at.isoformat(),
+            "summary": item.summary,
+            "created_at": item.created_at.isoformat(),
+        }
+        for item in interviews
+    ]
+
+
+@router.post("/interviews", status_code=status.HTTP_201_CREATED)
+async def create_interview(
+    case_id: UUID, payload: InterviewRequest, request: Request, db: Db, user: CurrentUser
+):
+    case = await investigation_case(case_id, db, user)
+    require_investigator(user)
+    interview = InterviewRecord(
+        case_id=case.id,
+        author_id=user.id,
+        interviewee_name=payload.interviewee_name.strip(),
+        interviewee_role=payload.interviewee_role.strip() if payload.interviewee_role else None,
+        interview_at=payload.interview_at,
+        summary=payload.summary.strip(),
+    )
+    db.add(interview)
+    db.add(CaseActivity(
+        case_id=case.id,
+        actor_id=user.id,
+        activity_type="interview_recorded",
+        description=f"Interview recorded with {payload.interviewee_name}",
+    ))
+    await db.flush()
+    await record_audit(db, "interview_record_created", user.id, request, str(interview.id))
+    await db.commit()
+    await db.refresh(interview)
+    return {
+        "id": str(interview.id),
+        "case_id": str(case.id),
+        "interviewee_name": interview.interviewee_name,
+        "interview_at": interview.interview_at.isoformat(),
+    }
