@@ -205,5 +205,6 @@ def test_production_config_accepts_s3_with_bucket():
         s3_bucket="tc-prod",
         s3_access_key_id="AKIAIOSFODNN7EXAMPLE",
         s3_secret_access_key="secret",
+        voice_service_secret="secure-voice-service-secret-32chars",
     )
     assert s.storage_provider == "s3"

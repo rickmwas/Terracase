@@ -74,6 +74,8 @@ async def process_next_job() -> bool:
             await process_email_notification(UUID(entity_id))
         elif task_type == "institutional_ingest":
             await process_institutional_document(UUID(entity_id))
+        elif task_type == "voice_reminder":
+            await process_voice_reminder(UUID(entity_id))
         else:
             raise ValueError(f"Unsupported background task type: {task_type}")
     except Exception as exc:
@@ -374,6 +376,74 @@ def _parse_uuid(value: str) -> UUID | None:
         return UUID(value)
     except ValueError:
         return None
+
+
+async def process_voice_reminder(job_id: UUID) -> None:
+    """
+    Process a voice_reminder background job:
+    1. Generate a 6-digit OTP, store its hash on the VoiceCallJob.
+    2. Build the browser call-link URL.
+    3. Send an in-app Notification (and email if configured) with the link + OTP.
+    4. Mark job status as link_delivered.
+    """
+    from app.api.routes.voice import generate_voice_otp
+    from app.models.models import Notification, VoiceCallJob
+
+    async with SessionFactory() as db:
+        job = await db.get(VoiceCallJob, job_id)
+        if not job:
+            raise ValueError(f"VoiceCallJob {job_id} not found")
+        if job.status not in {"queued", "connected", "link_delivered"}:
+            logger.info("Voice reminder job %s already in terminal state %s", job_id, job.status)
+            return
+
+        otp, otp_hash = generate_voice_otp()
+        job.verification_code_hash = otp_hash
+        job.status = "link_delivered"
+
+        link = f"{settings.web_base_url}/voice/{job_id}"
+        body = (
+            f"Your complaint {job.reference} requires your response.\n\n"
+            f"Join the voice call: {link}\n\n"
+            f"Your one-time verification code: {otp}\n"
+            f"(Valid for {settings.voice_otp_ttl_minutes} minutes.)\n\n"
+            f"If you did not expect this call, please ignore this message."
+        )
+        db.add(Notification(
+            user_id=job.requested_by_id,
+            title="Voice call link — TerraCase",
+            body=body,
+            channel="in_app",
+        ))
+        # Also queue an email notification if the provider is configured
+        if settings.email_provider.strip().lower() == "smtp" and job.requested_by_id:
+            email_key = f"voice_email:{job_id}"
+            existing = await db.scalar(
+                select(BackgroundJob).where(BackgroundJob.idempotency_key == email_key)
+            )
+            if not existing:
+                from app.models.models import User as _User
+                recipient = await db.get(_User, job.requested_by_id)
+                if recipient and recipient.email:
+                    # Store a minimal notification for email delivery
+                    email_notif = Notification(
+                        user_id=job.requested_by_id,
+                        title="Voice call link — TerraCase",
+                        body=body,
+                        channel="email",
+                        delivery_status="pending",
+                    )
+                    db.add(email_notif)
+                    await db.flush()
+                    db.add(BackgroundJob(
+                        task_type="email_notification",
+                        entity_type="notification",
+                        entity_id=str(email_notif.id),
+                        status="queued",
+                        idempotency_key=email_key,
+                    ))
+        await db.commit()
+        logger.info("Voice reminder sent for job %s, link=%s", job_id, link)
 
 
 async def run_worker() -> None:

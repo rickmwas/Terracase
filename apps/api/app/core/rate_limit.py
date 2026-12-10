@@ -162,3 +162,8 @@ class AuthenticationRateLimiter:
 
     async def check(self, request: Request) -> None:
         await self._backend.check(request)
+
+    def reset(self) -> None:
+        """Clear all in-process counters. Use in tests only."""
+        if isinstance(self._backend, _LocalRateLimiter):
+            self._backend._requests.clear()

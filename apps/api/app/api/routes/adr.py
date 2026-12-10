@@ -265,6 +265,36 @@ async def schedule_session(
     db.add(session)
     await record_audit(db, "adr_session_scheduled", user.id, request, str(referral.id))
     await db.commit()
+    # Queue a voice reminder for the complainant if they prefer voice calls
+    case = await db.get(Case, referral.case_id)
+    if case:
+        complaint = await db.get(Complaint, case.complaint_id)
+        if complaint and getattr(complaint, "preferred_communication", None) == "voice":
+            from app.models.models import VoiceCallJob as _VCJ, BackgroundJob as _BJ
+            import datetime as _dt
+            voice_job = _VCJ(
+                idempotency_key=f"adr_session:{session.id}",
+                purpose="attendance_reminder",
+                reference=complaint.reference,
+                case_status="adr",
+                communication_preference="voice",
+                contact_consent=True,
+                is_synthetic=False,
+                status="queued",
+                scheduled_at=_dt.datetime.now(_dt.timezone.utc),
+                max_attempts=3,
+                requested_by_id=complaint.complainant_id,
+            )
+            db.add(voice_job)
+            await db.flush()
+            db.add(_BJ(
+                task_type="voice_reminder",
+                entity_type="voice_call_job",
+                entity_id=str(voice_job.id),
+                status="queued",
+                idempotency_key=f"voice_remind_adr:{session.id}",
+            ))
+            await db.commit()
     return {"id": str(session.id), "referral_id": str(referral.id), "scheduled_at": session.scheduled_at.isoformat()}
 
 

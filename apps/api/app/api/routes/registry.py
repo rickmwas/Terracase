@@ -12,6 +12,7 @@ from app.core.database import get_db
 from app.models.base import RoleName
 from app.models.models import (
     AuditLog,
+    BackgroundJob,
     Case,
     CaseActivity,
     Complaint,
@@ -206,6 +207,34 @@ async def request_information(
     ))
     await record_audit(db, "complaint_information_requested", user.id, request, str(complaint.id))
     await db.commit()
+    # If the complainant prefers voice communication, queue a call-link reminder
+    complainant = await db.get(User, complaint.complainant_id)
+    if complainant and getattr(complainant, "preferred_communication", None) == "voice":
+        await db.refresh(complainant)
+        from app.models.models import VoiceCallJob as _VCJ
+        voice_job = _VCJ(
+            idempotency_key=f"info_req:{information_request.id}",
+            purpose="information_request",
+            reference=complaint.reference,
+            case_status="awaiting_information",
+            communication_preference="voice",
+            contact_consent=True,
+            is_synthetic=False,
+            status="queued",
+            scheduled_at=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+            max_attempts=3,
+            requested_by_id=complaint.complainant_id,
+        )
+        db.add(voice_job)
+        await db.flush()
+        db.add(BackgroundJob(
+            task_type="voice_reminder",
+            entity_type="voice_call_job",
+            entity_id=str(voice_job.id),
+            status="queued",
+            idempotency_key=f"voice_remind:{information_request.id}",
+        ))
+        await db.commit()
     return {"id": str(information_request.id), "status": "awaiting_information"}
 
 

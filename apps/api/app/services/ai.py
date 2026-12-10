@@ -37,6 +37,13 @@ class AssessmentProviderError(Exception):
     pass
 
 
+class ProviderHealthStatus(BaseModel):
+    provider: str
+    healthy: bool
+    detail: str
+    latency_ms: int | None = None
+
+
 class UnconfiguredAssessmentProvider:
     name = "unconfigured"
 
@@ -501,13 +508,6 @@ def get_assessment_provider(
     return UnconfiguredAssessmentProvider(
         "Set AI_PROVIDER to ollama, openai, or gemini."
     )
-
-
-class ProviderHealthStatus(BaseModel):
-    provider: str
-    healthy: bool
-    detail: str
-    latency_ms: int | None = None
 
 
 class RerankCandidate(BaseModel):

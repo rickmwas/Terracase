@@ -17,6 +17,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.models import (
+    ADRReferral,
+    AuditLog,
+    AdvocateCaseAccess,
+    Case,
+    CaseAssignment,
+    Complaint,
     VoiceCallJob,
     VoiceCallSession,
     VoiceCallbackRequest,
@@ -175,8 +181,16 @@ def check_call_eligibility(
     contact_consent: bool,
     is_synthetic: bool,
 ) -> None:
-    if not is_synthetic or not reference.startswith(SYNTHETIC_REFERENCE_PREFIX):
-        raise VoiceEligibilityError("Voice sandbox accepts synthetic test references only")
+    from app.core.config import get_settings
+    config = get_settings()
+
+    if not config.voice_real_mode:
+        # Synthetic-only sandbox — used in CI and test mode
+        if not is_synthetic or not reference.startswith(SYNTHETIC_REFERENCE_PREFIX):
+            raise VoiceEligibilityError("Voice sandbox accepts synthetic test references only")
+    # In real mode: any reference is accepted; identity is verified by room
+    # token (V3) and OTP (V6) at call time, not at scheduling time.
+
     try:
         selected_purpose = VoicePurpose(purpose)
     except ValueError as exc:
@@ -324,6 +338,13 @@ class VoiceOrchestrator:
         job.status = "connected"
         job.next_attempt_at = None
         self.db.add(session)
+        # V8 — audit: call started
+        self.db.add(AuditLog(
+            actor_id=job.requested_by_id,
+            action="voice_call_started",
+            resource_type="voice_call_session",
+            resource_id=str(session.id) if session.id else None,
+        ))
         await self.db.flush()
         return session
 
@@ -440,6 +461,17 @@ class VoiceOrchestrator:
             session.ended_at = datetime.now(timezone.utc)
             session.outcome = session.outcome or "caller_ended"
             session.job.status = "completed"
+            # V8 — audit: call completed + compute duration
+            if session.ended_at and hasattr(session, "created_at") and session.created_at:
+                duration = int((session.ended_at - session.created_at).total_seconds())
+                if hasattr(session, "duration_seconds"):
+                    session.duration_seconds = duration
+            self.db.add(AuditLog(
+                actor_id=session.job.requested_by_id,
+                action="voice_call_completed",
+                resource_type="voice_call_session",
+                resource_id=str(session.id),
+            ))
             result = {"ended": True}
 
         session.tool_results = {**session.tool_results, tool.value: result}

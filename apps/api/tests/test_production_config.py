@@ -17,6 +17,7 @@ _SECURE = dict(
     jwt_secret_key="a" * 32,
     auth_cookie_secure=True,
     app_cors_origins="https://terracase.example.com",
+    voice_service_secret="secure-voice-svc-secret-32-chars-xx",
 )
 
 

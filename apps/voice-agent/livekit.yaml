@@ -1,0 +1,14 @@
+# LiveKit server configuration for TerraCase local development.
+# In production, replace keys with strong generated values and set
+# use_external_ip: true with the correct public IP or domain.
+port: 7880
+log_level: info
+rtc:
+  port_range_start: 50000
+  port_range_end: 50020          # small UDP range for local dev
+  use_external_ip: false         # true for cloud/VPS deployment
+  tcp_port: 7881
+keys:
+  # Format: "API_KEY: API_SECRET"
+  # Overridden at runtime by the LIVEKIT_KEYS env var in docker-compose.
+  terracase: change-livekit-secret

@@ -562,6 +562,41 @@ async def assess_complaint(
 ):
     complaint = await get_owned_complaint(complaint_id, user, db)
     provider = get_assessment_provider()
+
+    # Retrieve institutional legal context (public knowledge, not other
+    # cases' evidence) plus this complaint's own indexed evidence, to ground
+    # the assessment. Failures here degrade gracefully — the assessment can
+    # still run ungrounded.
+    institutional_context: list[dict] = []
+    try:
+        from app.services.rag import PermittedScopes, hybrid_search
+
+        scopes = PermittedScopes(
+            allow_institutional=True,
+            case_ids=[complaint.case.id] if complaint.case else [],
+            complaint_ids=[complaint.id],
+        )
+        chunks = await hybrid_search(
+            db,
+            f"{complaint.title} {complaint.category} {complaint.description[:300]}",
+            scopes,
+            corpora=("institutional", "case_evidence"),
+            top_k=5,
+        )
+        institutional_context = [
+            {
+                "citation_code": chunk.citation_code or chunk.title_or_filename,
+                "content": chunk.content,
+                "source": chunk.corpus_type,
+            }
+            for chunk in chunks
+        ]
+    except Exception as exc:
+        import logging
+        logging.getLogger("terracase.assessment").warning(
+            "RAG grounding unavailable during assessment: %s", exc
+        )
+
     try:
         assessment_data = await provider.assess({
             "title": complaint.title,
@@ -572,6 +607,7 @@ async def assess_complaint(
             "claimed_amount": str(complaint.claimed_amount) if complaint.claimed_amount is not None else None,
             "claimed_currency": complaint.claimed_currency,
             "document_count": len(complaint.documents),
+            "institutional_context": institutional_context,
         })
     except AssessmentProviderError as exc:
         raise HTTPException(

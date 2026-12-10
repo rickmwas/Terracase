@@ -3,7 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.base import RoleName
-from app.models.models import ADRReferral, AdvocateCaseAccess, Case, CaseAssignment, User
+from app.models.models import ADRReferral, AdvocateCaseAccess, Case, CaseAssignment, Complaint, User
 
 
 async def require_case_access(
@@ -16,6 +16,17 @@ async def require_case_access(
     role = user.role.name
     if role in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
         return
+    if role == RoleName.COMPLAINANT and not write:
+        # Complainants may read their own case (search, detail) but never
+        # mutate case-level records.
+        complaint = await db.scalar(
+            select(Complaint.id).where(
+                Complaint.id == case.complaint_id,
+                Complaint.complainant_id == user.id,
+            )
+        )
+        if complaint:
+            return
     if role == RoleName.INVESTIGATOR:
         assigned = await db.scalar(
             select(CaseAssignment.id).where(

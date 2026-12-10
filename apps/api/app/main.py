@@ -23,7 +23,9 @@ from app.core.rate_limit import AuthenticationRateLimiter
 from fastapi import Request
 
 settings = get_settings()
-auth_rate_limiter = AuthenticationRateLimiter()
+# In test mode raise the rate limit to prevent cross-fixture interference.
+_rate_limit = 200 if settings.app_env.strip().lower() in {"test", "testing"} else 10
+auth_rate_limiter = AuthenticationRateLimiter(limit=_rate_limit)
 
 
 @asynccontextmanager

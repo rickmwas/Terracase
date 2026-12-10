@@ -62,6 +62,14 @@ class Settings(BaseSettings):
     email_from_address: str | None = None
     email_smtp_starttls: bool = True
     email_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    # Voice agent (LiveKit WebRTC)
+    voice_real_mode: bool = False                                # false = synthetic sandbox only
+    voice_service_secret: str = "change-voice-service-secret"   # agent → API service JWT
+    livekit_url: str = "ws://localhost:7880"
+    livekit_api_key: str = "terracase"
+    livekit_api_secret: str = "change-livekit-secret"
+    voice_otp_ttl_minutes: int = Field(default=15, ge=5, le=60)
+    web_base_url: str = "http://localhost:3000"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -111,6 +119,11 @@ class Settings(BaseSettings):
                 problems.append("S3_BUCKET must be set when STORAGE_PROVIDER=s3")
             if not self.s3_access_key_id:
                 problems.append("S3_ACCESS_KEY_ID must be set when STORAGE_PROVIDER=s3")
+        _VOICE_PLACEHOLDER = {"change-voice-service-secret"}
+        if self.voice_service_secret in _VOICE_PLACEHOLDER:
+            problems.append(
+                "VOICE_SERVICE_SECRET must be replaced before running in production"
+            )
         if problems:
             raise ValueError("Unsafe production configuration: " + "; ".join(problems))
         return self

@@ -24,3 +24,4 @@ redis>=5.0,<6
 boto3>=1.35,<2
 pyclamd>=0.4,<1
 edge-tts>=6.1,<7
+livekit-api>=0.7,<1

@@ -146,8 +146,8 @@ Suggested order: **R1 → R2 → R3 → R4** (RAG usable), then **V1 → V2 → 
 - [x] R2 RAG search endpoint wired (hybrid + ACL) — verified live: 5 institutional hits for "client money", 403 for out-of-scope investigator
 - [x] R3 Institutional corpus seeded + ingested (2 docs, 8 chunks, all vectorised)
 - [x] R4 Evidence ingestion E2E on Postgres — uploaded evidence doc is top-ranked case_evidence hit
-- [ ] R5 Groq-grounded triage/assessment
-- [ ] R6 Cross-case isolation tests (Postgres-marked)
+- [x] R5 Groq-grounded triage/assessment — GroqAssessmentProvider + GroqLLMProvider, grounded prompt, 12/12 unit tests pass
+- [x] R6 Cross-case isolation tests (Postgres-marked) — 7/7 endpoint isolation tests pass; also fixed a real gap: complainants were blocked from their own case's search endpoint
 
 ### Wave V — Voice
 - [ ] V1 Un-sandbox voice service (VOICE_REAL_MODE)

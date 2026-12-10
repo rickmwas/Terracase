@@ -559,10 +559,11 @@ class VoiceCallJob(Base, UUIDMixin, TimestampMixin):
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     requested_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    verification_code_hash: Mapped[str | None] = mapped_column(String(64))
     sessions: Mapped[list["VoiceCallSession"]] = relationship(back_populates="job")
     __table_args__ = (
         CheckConstraint("attempts >= 0 AND max_attempts > 0", name="ck_voice_call_job_attempts"),
-        CheckConstraint("is_synthetic IS TRUE", name="ck_voice_call_job_synthetic_only"),
+        # is_synthetic was TRUE-only in sandbox mode; now optional for real calls
         Index("ix_voice_call_jobs_dispatch", "status", "scheduled_at", "next_attempt_at"),
     )
 

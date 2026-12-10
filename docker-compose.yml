@@ -87,6 +87,47 @@ services:
     depends_on:
       - api
 
+  # LiveKit WebRTC server — required for browser voice calls
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit/livekit.yaml
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "50000-50020:50000-50020/udp"
+    volumes:
+      - ./apps/voice-agent/livekit.yaml:/etc/livekit/livekit.yaml:ro
+    environment:
+      # Override the keys in the YAML at runtime.
+      # Format: "KEY: SECRET" (space after colon is required by LiveKit)
+      LIVEKIT_KEYS: "terracase: ${LIVEKIT_API_SECRET:-change-livekit-secret}"
+    restart: unless-stopped
+
+  # Voice agent worker — connects to LiveKit and handles calls
+  voice-agent:
+    build:
+      context: ./apps/voice-agent
+    environment:
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_API_KEY: terracase
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-change-livekit-secret}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      TERRACASE_API_URL: http://api:8000
+      VOICE_SERVICE_SECRET: ${VOICE_SERVICE_SECRET:-change-voice-service-secret}
+      KOKORO_BASE_URL: ${KOKORO_BASE_URL:-http://kokoro:8880/v1}
+    depends_on:
+      - livekit
+      - api
+    restart: unless-stopped
+
+  # Kokoro-FastAPI TTS sidecar — only started with: docker compose --profile kokoro up
+  kokoro:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:v0.2.1
+    profiles: [kokoro]
+    ports:
+      - "8880:8880"
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   clamav_data:
