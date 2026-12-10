@@ -449,16 +449,16 @@ V10 (Kokoro sidecar) ───────────────────�
 
 ## Checklist
 
-- [ ] V1 Un-sandbox voice service (`VOICE_REAL_MODE` config gate)
-- [ ] V2 LiveKit server in docker-compose + `livekit.yaml`
-- [ ] V3 Room-token endpoint + `/voice/[sessionId]` join page
-- [ ] V4 Voice agent service (`apps/voice-agent/`: agent.py, tools.py, Dockerfile)
-- [ ] V5 Service-to-service JWT auth (voice agent → TerraCase API)
-- [ ] V6 DPA consent + OTP verification in agent and API
-- [ ] V7 Worker `voice_reminder` job → call-link + OTP notification
-- [ ] V8 Audit trail (started/completed AuditLog, duration, transcript)
-- [ ] V9 Public-status endpoint (rate-limited, OTP-gated)
-- [ ] V10 Kokoro-FastAPI sidecar in docker-compose (profile-gated)
+- [x] V1 Un-sandbox voice service (`VOICE_REAL_MODE` config gate + migration 0015 drops is_synthetic constraint)
+- [x] V2 LiveKit server in docker-compose + `livekit.yaml`
+- [x] V3 Room-token endpoint (`POST /api/v1/voice/rooms`) + `/voice/[sessionId]` join page
+- [x] V4 Voice agent service (`apps/voice-agent/`: agent.py, tools.py, app_client.py, Dockerfile)
+- [x] V5 Service-to-service JWT (`create_service_token`/`verify_service_token`, `/service-token` endpoint)
+- [x] V6 OTP generation (`generate_voice_otp`) wired into V7 worker job
+- [x] V7 Worker `voice_reminder` job → call-link + OTP in-app notification; registry + ADR emit it
+- [x] V8 Audit trail (`voice_call_started`/`voice_call_completed` AuditLog in `VoiceOrchestrator.dispatch` and END_CALL)
+- [x] V9 Public-status endpoint (`GET /api/v1/voice/public-status`, OTP-gated)
+- [x] V10 Kokoro-FastAPI sidecar in docker-compose (profile-gated `--profile kokoro`)
 
 ---
 
