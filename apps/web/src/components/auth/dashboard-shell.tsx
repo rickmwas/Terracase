@@ -52,6 +52,7 @@ const navigation: Record<UserRole, NavItem[]> = {
     { label: "Overview", href: "/registry/dashboard", icon: House },
     { label: "Complaint queue", href: "/registry/complaints", icon: ClipboardList },
     { label: "Registered cases", href: "/registry/cases", icon: FolderKanban },
+    { label: "Advocate access", href: "/registry/advocate-access", icon: Users },
     { label: "Reports", href: "/reports", icon: ChartNoAxesCombined },
     ...commonItems,
   ],
@@ -240,6 +241,7 @@ export function DashboardShell({
                     <strong>{user?.name}</strong>
                     <span>{user?.email}</span>
                   </div>
+                  <Link href="/settings/security" role="menuitem" onClick={() => setProfileOpen(false)}>Security settings</Link>
                   <button type="button" role="menuitem" onClick={signOut}>Sign out</button>
                 </div>
               )}

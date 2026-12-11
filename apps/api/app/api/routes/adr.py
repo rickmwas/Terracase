@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +23,7 @@ from app.models.models import (
     AdvocateCaseAccess,
     FinancialObligation,
     Notification,
+    Role,
     SettlementAgreement,
     User,
 )
@@ -131,6 +132,27 @@ async def refer_case(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="ADR officer is unavailable")
         if officer.role.name not in {RoleName.ADR_OFFICER, RoleName.ADMIN}:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Assigned user must be an ADR officer")
+    else:
+        officer_id = await db.scalar(
+            select(User.id)
+            .join(Role, Role.id == User.role_id)
+            .outerjoin(
+                ADRReferral,
+                and_(
+                    ADRReferral.assigned_officer_id == User.id,
+                    ADRReferral.status != "completed",
+                ),
+            )
+            .where(Role.name == RoleName.ADR_OFFICER, User.is_active.is_(True))
+            .group_by(User.id)
+            .order_by(func.count(ADRReferral.id), User.id)
+            .limit(1)
+        )
+        if officer_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No active ADR officers are available for assignment",
+            )
     old_status = case.status
     case.status = CaseStatus.ADR
     referral = ADRReferral(

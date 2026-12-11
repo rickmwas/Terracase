@@ -14,6 +14,7 @@ from app.models.models import (
     AdvocateResponseRecord,
     Case,
     CaseActivity,
+    Role,
     User,
 )
 from app.services.case_access import require_case_access
@@ -31,6 +32,23 @@ class AdvocateResponseRequest(BaseModel):
     response_text: str = Field(min_length=1, max_length=20000)
 
 
+def require_registry_access(user: User) -> None:
+    if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Registry permissions required")
+
+
+@router.get("/users/available")
+async def available_advocates(db: Db, user: CurrentUser):
+    require_registry_access(user)
+    advocates = await db.scalars(
+        select(User)
+        .join(Role, User.role_id == Role.id)
+        .where(Role.name == RoleName.ADVOCATE, User.is_active.is_(True))
+        .order_by(User.full_name)
+    )
+    return [{"id": str(item.id), "name": item.full_name} for item in advocates]
+
+
 @router.get("/cases")
 async def advocate_cases(db: Db, user: CurrentUser):
     if user.role.name != RoleName.ADVOCATE:
@@ -44,6 +62,24 @@ async def advocate_cases(db: Db, user: CurrentUser):
     return [
         {"id": str(case.id), "reference": case.reference, "status": case.status.value, "created_at": case.created_at.isoformat()}
         for case in cases
+    ]
+
+
+@router.get("/cases/{case_id}/access")
+async def list_case_advocate_access(case_id: UUID, db: Db, user: CurrentUser):
+    require_registry_access(user)
+    case = await db.get(Case, case_id)
+    if not case:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found")
+    access_records = await db.execute(
+        select(AdvocateCaseAccess, User.full_name)
+        .join(User, AdvocateCaseAccess.user_id == User.id)
+        .where(AdvocateCaseAccess.case_id == case.id, AdvocateCaseAccess.active.is_(True))
+        .order_by(AdvocateCaseAccess.created_at)
+    )
+    return [
+        {"user_id": str(item.user_id), "name": name}
+        for item, name in access_records
     ]
 
 

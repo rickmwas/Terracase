@@ -16,6 +16,8 @@ from app.core.database import get_db
 from app.main import app
 from app.models.base import RoleName
 from app.models.models import (
+    ADRReferral,
+    AdvocateCaseAccess,
     Case,
     CaseAssignment,
     CaseAssignmentHistory,
@@ -115,6 +117,13 @@ async def test_case_assignment_is_exclusive_audited_and_access_scoped(db_session
 
     reassigned = await client.post(url, json={"user_id": str(next_investigator.id), "reason": "Workload change"})
     assert reassigned.status_code == 201
+    listed_cases = await client.get("/api/v1/cases")
+    assert listed_cases.status_code == 200
+    assigned_case = next(item for item in listed_cases.json() if item["id"] == str(case.id))
+    assert assigned_case["assigned_to"] == {
+        "id": str(next_investigator.id),
+        "name": next_investigator.full_name,
+    }
 
     assignments = list(await db_session.scalars(select(CaseAssignment).where(CaseAssignment.case_id == case.id)))
     assert {item.user_id: item.active for item in assignments} == {
@@ -147,6 +156,69 @@ async def test_case_assignment_is_exclusive_audited_and_access_scoped(db_session
         json={"status": "open", "reason": "Invalid backwards transition"},
     )
     assert bad_transition.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_registry_can_list_active_investigators_only(db_session, api_client):
+    client, set_user = api_client
+    registry = await make_user(db_session, RoleName.REGISTRY_OFFICER)
+    investigator = await make_user(db_session, RoleName.INVESTIGATOR)
+    inactive_investigator = await make_user(db_session, RoleName.INVESTIGATOR)
+    inactive_investigator.is_active = False
+    advocate = await make_user(db_session, RoleName.ADVOCATE)
+    await db_session.commit()
+
+    set_user(registry)
+    response = await client.get("/api/v1/cases/investigators")
+    assert response.status_code == 200
+    assert response.json() == [{"id": str(investigator.id), "name": investigator.full_name}]
+
+    set_user(advocate)
+    denied = await client.get("/api/v1/cases/investigators")
+    assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_registry_can_manage_case_advocate_access_choices(db_session, api_client):
+    client, set_user = api_client
+    registry = await make_user(db_session, RoleName.REGISTRY_OFFICER)
+    advocate = await make_user(db_session, RoleName.ADVOCATE)
+    additional_advocate = await make_user(db_session, RoleName.ADVOCATE)
+    inactive_advocate = await make_user(db_session, RoleName.ADVOCATE)
+    inactive_advocate.is_active = False
+    case = await make_case(db_session)
+    db_session.add(AdvocateCaseAccess(
+        case_id=case.id,
+        user_id=advocate.id,
+        granted_by_id=registry.id,
+        active=True,
+    ))
+    await db_session.commit()
+
+    set_user(registry)
+    available = await client.get("/api/v1/advocate/users/available")
+    assert available.status_code == 200
+    assert {item["id"] for item in available.json()} == {
+        str(advocate.id),
+        str(additional_advocate.id),
+    }
+
+    accesses = await client.get(f"/api/v1/advocate/cases/{case.id}/access")
+    assert accesses.status_code == 200
+    assert accesses.json() == [{"user_id": str(advocate.id), "name": advocate.full_name}]
+    granted = await client.post(
+        f"/api/v1/advocate/cases/{case.id}/access",
+        json={"advocate_user_id": str(additional_advocate.id)},
+    )
+    assert granted.status_code == 201
+    revoked = await client.delete(
+        f"/api/v1/advocate/cases/{case.id}/access/{additional_advocate.id}"
+    )
+    assert revoked.status_code == 204
+
+    set_user(advocate)
+    denied = await client.get(f"/api/v1/advocate/cases/{case.id}/access")
+    assert denied.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -373,6 +445,57 @@ async def test_adr_settlement_requires_both_parties_and_creates_obligation(db_se
         json={"amount": "500.00", "currency": "KES", "terms": "An invalid second settlement offer."},
     )
     assert additional_agreement.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_adr_referral_is_assigned_to_least_loaded_active_officer(db_session, api_client):
+    client, set_user = api_client
+    registry = await make_user(db_session, RoleName.REGISTRY_OFFICER)
+    busier_officer = await make_user(db_session, RoleName.ADR_OFFICER)
+    available_officer = await make_user(db_session, RoleName.ADR_OFFICER)
+    inactive_officer = await make_user(db_session, RoleName.ADR_OFFICER)
+    inactive_officer.is_active = False
+
+    existing_case = await make_case(db_session)
+    db_session.add(ADRReferral(
+        case_id=existing_case.id,
+        referred_by_id=registry.id,
+        assigned_officer_id=busier_officer.id,
+        eligibility_reason="Existing active referral for workload balancing.",
+        status="in_progress",
+    ))
+    case = await make_case(db_session)
+    case.status = CaseStatus.INVESTIGATION
+    await db_session.commit()
+
+    set_user(registry)
+    response = await client.post(
+        f"/api/v1/adr/cases/{case.id}/referrals",
+        json={"reason": "The parties may resolve this matter through mediation."},
+    )
+    assert response.status_code == 201
+    referral = await db_session.get(ADRReferral, UUID(response.json()["id"]))
+    assert referral.assigned_officer_id == available_officer.id
+
+    notification = await db_session.scalar(
+        select(Notification).where(
+            Notification.user_id == available_officer.id,
+            Notification.title == "ADR referral assigned",
+        )
+    )
+    assert notification is not None
+
+    busier_officer.is_active = False
+    available_officer.is_active = False
+    case_without_officer = await make_case(db_session)
+    case_without_officer.status = CaseStatus.INVESTIGATION
+    await db_session.commit()
+    unavailable = await client.post(
+        f"/api/v1/adr/cases/{case_without_officer.id}/referrals",
+        json={"reason": "The parties may resolve this matter through mediation."},
+    )
+    assert unavailable.status_code == 409
+    assert unavailable.json()["detail"] == "No active ADR officers are available for assignment"
 
 
 @pytest.mark.asyncio
