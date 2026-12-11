@@ -631,7 +631,9 @@ h3 {
   text-overflow: ellipsis;
 }
 
-.profile-menu button {
+.profile-menu button,
+.profile-menu a {
+  display: block;
   width: 100%;
   padding: 10px;
   border: 0;
@@ -640,9 +642,11 @@ h3 {
   color: var(--brand-strong);
   cursor: pointer;
   text-align: left;
+  text-decoration: none;
 }
 
-.profile-menu button:hover {
+.profile-menu button:hover,
+.profile-menu a:hover {
   background: var(--brand-soft);
 }
 

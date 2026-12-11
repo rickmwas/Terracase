@@ -85,6 +85,7 @@ export interface CaseSummary {
   category: string;
   deadline: string | null;
   created_at: string;
+  assigned_to: { id: string; name: string } | null;
 }
 
 export interface ApiFile {

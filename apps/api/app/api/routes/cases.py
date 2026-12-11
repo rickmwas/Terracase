@@ -25,6 +25,7 @@ from app.models.models import (
     CaseTask,
     Document,
     Notification,
+    Role,
     User,
 )
 from app.services.case_access import require_case_access
@@ -75,12 +76,14 @@ async def load_case(db: AsyncSession, case_id: UUID) -> Case:
 
 @router.get("")
 async def list_cases(db: Db, user: CurrentUser):
-    statement = select(Case).options(selectinload(Case.complaint)).order_by(Case.created_at.desc())
-    if user.role.name not in {
+    registry_view = user.role.name in {
         RoleName.ADMIN,
         RoleName.REGISTRY_OFFICER,
-        RoleName.FINANCE_OFFICER,
-    }:
+    }
+    statement = select(Case).options(
+        selectinload(Case.complaint),
+    ).order_by(Case.created_at.desc())
+    if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER, RoleName.FINANCE_OFFICER}:
         if user.role.name == RoleName.INVESTIGATOR:
             statement = statement.join(CaseAssignment).where(
                 CaseAssignment.user_id == user.id,
@@ -96,6 +99,22 @@ async def list_cases(db: Db, user: CurrentUser):
         else:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Case access required")
     cases = (await db.execute(statement)).scalars().unique().all()
+    assignees: dict[UUID, dict[str, str]] = {}
+    if registry_view and cases:
+        assignments = await db.execute(
+            select(CaseAssignment, User.full_name)
+            .join(User, CaseAssignment.user_id == User.id)
+            .where(
+                CaseAssignment.case_id.in_([case.id for case in cases]),
+                CaseAssignment.active.is_(True),
+            )
+            .order_by(CaseAssignment.created_at.desc())
+        )
+        for assignment, name in assignments:
+            assignees.setdefault(
+                assignment.case_id,
+                {"id": str(assignment.user_id), "name": name},
+            )
     return [
         {
             "id": str(case.id),
@@ -106,9 +125,23 @@ async def list_cases(db: Db, user: CurrentUser):
             "category": case.category,
             "deadline": case.deadline.isoformat() if case.deadline else None,
             "created_at": case.created_at.isoformat(),
+            "assigned_to": assignees.get(case.id) if registry_view else None,
         }
         for case in cases
     ]
+
+
+@router.get("/investigators")
+async def list_investigators(db: Db, user: CurrentUser):
+    if user.role.name not in {RoleName.ADMIN, RoleName.REGISTRY_OFFICER}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Registry permissions required")
+    investigators = await db.scalars(
+        select(User)
+        .join(Role, User.role_id == Role.id)
+        .where(Role.name == RoleName.INVESTIGATOR, User.is_active.is_(True))
+        .order_by(User.full_name)
+    )
+    return [{"id": str(item.id), "name": item.full_name} for item in investigators]
 
 
 @router.get("/{case_id}")

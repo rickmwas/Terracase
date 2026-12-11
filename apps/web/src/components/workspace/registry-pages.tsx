@@ -132,20 +132,205 @@ export function RegistryComplaintQueuePage() {
 }
 
 export function RegistryCasesPage() {
-  const { data, loading, error, reload } = useApiResource<CaseSummary[]>("/api/v1/cases");
+  const { authorizedRequest } = useAuth();
+  const { data, loading, error, reload, setData } = useApiResource<CaseSummary[]>("/api/v1/cases");
+  const investigatorsResource = useApiResource<Array<{ id: string; name: string }>>("/api/v1/cases/investigators");
   const cases = data ?? [];
+  const investigators = investigatorsResource.data ?? [];
+  const [selectedInvestigators, setSelectedInvestigators] = useState<Record<string, string>>({});
+  const [savingCaseId, setSavingCaseId] = useState("");
+  const [assignmentError, setAssignmentError] = useState("");
+
+  async function assignInvestigator(caseItem: CaseSummary) {
+    const investigatorId = selectedInvestigators[caseItem.id] ?? caseItem.assigned_to?.id ?? "";
+    if (!investigatorId) return;
+    setSavingCaseId(caseItem.id);
+    setAssignmentError("");
+    try {
+      await authorizedRequest(`/api/v1/cases/${caseItem.id}/assignments`, {
+        method: "POST",
+        body: JSON.stringify({ user_id: investigatorId }),
+      });
+      const investigator = investigators.find((item) => item.id === investigatorId);
+      if (investigator) {
+        setData((current) => current?.map((item) => item.id === caseItem.id
+          ? { ...item, assigned_to: investigator }
+          : item) ?? null);
+      }
+    } catch (caught) {
+      setAssignmentError(caught instanceof Error ? caught.message : "The investigator could not be assigned.");
+    } finally {
+      setSavingCaseId("");
+    }
+  }
+
   return (
     <ProtectedRoute role="registry_officer">
       <DashboardShell title="Registered cases">
-        <div className="page-intro"><p>Formal cases registered from complaint records.</p></div>
-        <Panel title="Case register">
+        <div className="page-intro"><p>Formal cases registered from complaint records. Assign or reassign each open case to an active investigator.</p></div>
+        {assignmentError && <ErrorState message={assignmentError} />}
+        {investigatorsResource.error && <ErrorState message={investigatorsResource.error} onRetry={investigatorsResource.reload} />}
+        <Panel title="Case register" description={`${cases.length} registered cases`}>
           {loading ? <LoadingState label="Loading registered cases" /> : error ? <ErrorState message={error} onRetry={reload} /> : cases.length === 0 ? <EmptyState title="No cases registered" description="Cases will appear after a complaint has been formally registered." /> : (
             <div className="table-wrap"><table className="data-table">
-              <thead><tr><th>Reference</th><th>Category</th><th>Status</th><th>Priority</th><th>Deadline</th><th>Registered</th><th /></tr></thead>
-              <tbody>{cases.map((item) => <tr key={item.id}><td className="table-primary">{item.reference}</td><td>{item.category}</td><td><StatusBadge status={item.status} /></td><td>{item.priority ?? "Not set"}</td><td>{item.deadline ? formatDate(item.deadline) : "Not set"}</td><td>{formatDate(item.created_at)}</td><td><Link className="link-inline" href={`/investigator/cases/${item.id}`}>Open case</Link></td></tr>)}</tbody>
+              <thead><tr><th>Reference</th><th>Category</th><th>Status</th><th>Priority</th><th>Deadline</th><th>Investigator</th><th>Registered</th><th /></tr></thead>
+              <tbody>{cases.map((item) => {
+                const selectedId = selectedInvestigators[item.id] ?? item.assigned_to?.id ?? "";
+                const terminal = item.status === "resolved" || item.status === "closed";
+                return (
+                  <tr key={item.id}>
+                    <td className="table-primary">{item.reference}</td><td>{item.category}</td><td><StatusBadge status={item.status} /></td>
+                    <td>{item.priority ?? "Not set"}</td><td>{item.deadline ? formatDate(item.deadline) : "Not set"}</td>
+                    <td>
+                      <div className="inline-form">
+                        <div className="field">
+                          <label className="field-label" htmlFor={`investigator-${item.id}`}>Investigator</label>
+                          <select
+                            id={`investigator-${item.id}`}
+                            value={selectedId}
+                            disabled={terminal || investigatorsResource.loading || investigatorsResource.error !== null}
+                            onChange={(event) => setSelectedInvestigators((current) => ({ ...current, [item.id]: event.target.value }))}
+                          >
+                            <option value="">Unassigned</option>
+                            {investigators.map((investigator) => <option key={investigator.id} value={investigator.id}>{investigator.name}</option>)}
+                          </select>
+                        </div>
+                        <button
+                          className="button button-secondary"
+                          type="button"
+                          disabled={terminal || !selectedId || selectedId === item.assigned_to?.id || savingCaseId === item.id || investigators.length === 0}
+                          onClick={() => assignInvestigator(item)}
+                        >
+                          {savingCaseId === item.id ? "Saving…" : item.assigned_to ? "Reassign" : "Assign"}
+                        </button>
+                      </div>
+                      {!investigatorsResource.loading && investigators.length === 0 && !investigatorsResource.error && <small>No active investigators are available.</small>}
+                      {terminal && <small>Closed or resolved cases cannot be assigned.</small>}
+                    </td>
+                    <td>{formatDate(item.created_at)}</td><td><Link className="link-inline" href={`/investigator/cases/${item.id}`}>Open case</Link></td>
+                  </tr>
+                );
+              })}</tbody>
             </table></div>
           )}
         </Panel>
+      </DashboardShell>
+    </ProtectedRoute>
+  );
+}
+
+type AdvocateAccessRecord = { user_id: string; name: string };
+
+export function RegistryAdvocateAccessPage() {
+  const { authorizedRequest } = useAuth();
+  const { data: cases, loading: casesLoading, error: casesError, reload: reloadCases } =
+    useApiResource<CaseSummary[]>("/api/v1/cases");
+  const { data: advocates, loading: advocatesLoading, error: advocatesError, reload: reloadAdvocates } =
+    useApiResource<Array<{ id: string; name: string }>>("/api/v1/advocate/users/available");
+  const [caseId, setCaseId] = useState("");
+  const [advocateId, setAdvocateId] = useState("");
+  const accessResource = useApiResource<AdvocateAccessRecord[]>(
+    caseId ? `/api/v1/advocate/cases/${caseId}/access` : null,
+  );
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [actionMessage, setActionMessage] = useState("");
+
+  async function grantAccess(event: FormEvent) {
+    event.preventDefault();
+    if (!caseId || !advocateId) return;
+    setBusy(true);
+    setActionError("");
+    setActionMessage("");
+    try {
+      await authorizedRequest(`/api/v1/advocate/cases/${caseId}/access`, {
+        method: "POST",
+        body: JSON.stringify({ advocate_user_id: advocateId }),
+      });
+      setAdvocateId("");
+      setActionMessage("Advocate access granted.");
+      accessResource.reload();
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Access could not be granted.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revokeAccess(advocate: AdvocateAccessRecord) {
+    setBusy(true);
+    setActionError("");
+    setActionMessage("");
+    try {
+      await authorizedRequest(`/api/v1/advocate/cases/${caseId}/access/${advocate.user_id}`, {
+        method: "DELETE",
+      });
+      setActionMessage(`Access revoked for ${advocate.name}.`);
+      accessResource.reload();
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "Access could not be revoked.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const currentAdvocates = accessResource.data ?? [];
+  const availableAdvocates = advocates ?? [];
+
+  return (
+    <ProtectedRoute role="registry_officer">
+      <DashboardShell title="Advocate access">
+        <div className="page-intro"><p>Grant or revoke an advocate account’s access to a registered case. Access changes are recorded in the audit log.</p></div>
+        {(casesError || advocatesError) && (
+          <ErrorState
+            message={casesError ?? advocatesError ?? "The required records could not be loaded."}
+            onRetry={() => { if (casesError) reloadCases(); if (advocatesError) reloadAdvocates(); }}
+          />
+        )}
+        {actionError && <ErrorState message={actionError} />}
+        {actionMessage && <p className="alert alert-success" role="status">{actionMessage}</p>}
+        <Panel title="Select a case">
+          <div className="field case-selector">
+            <label htmlFor="advocate-access-case">Registered case</label>
+            <select id="advocate-access-case" value={caseId} onChange={(event) => { setCaseId(event.target.value); setActionMessage(""); }}>
+              <option value="">Choose a case</option>
+              {(cases ?? []).map((item) => <option key={item.id} value={item.id}>{item.reference} · {humanize(item.status)}</option>)}
+            </select>
+          </div>
+          {casesLoading && <LoadingState label="Loading cases" />}
+          {!casesLoading && cases?.length === 0 && <EmptyState title="No registered cases" description="A case must be registered before advocate access can be granted." />}
+        </Panel>
+        {caseId && (
+          <Panel title="Authorised advocates" description="Only active advocate accounts are available to grant access.">
+            {advocatesLoading ? <LoadingState label="Loading advocate accounts" /> : accessResource.loading ? <LoadingState label="Loading case access" /> : accessResource.error ? <ErrorState message={accessResource.error} onRetry={accessResource.reload} /> : (
+              <>
+                <form className="inline-form" onSubmit={grantAccess}>
+                  <div className="field">
+                    <label htmlFor="advocate-account">Advocate account</label>
+                    <select id="advocate-account" value={advocateId} onChange={(event) => setAdvocateId(event.target.value)} required>
+                      <option value="">Choose an advocate</option>
+                      {availableAdvocates.filter((item) => !currentAdvocates.some((granted) => granted.user_id === item.id)).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </select>
+                  </div>
+                  <button className="button button-primary" type="submit" disabled={busy || !advocateId}>{busy ? "Saving…" : "Grant access"}</button>
+                </form>
+                {currentAdvocates.length === 0 ? <EmptyState title="No advocate access" description="Grant access to an active advocate account using the form above." /> : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead><tr><th>Advocate</th><th>Access</th><th /></tr></thead>
+                      <tbody>{currentAdvocates.map((item) => (
+                        <tr key={item.user_id}>
+                          <td className="table-primary">{item.name}</td><td><StatusBadge status="active" /></td>
+                          <td><button className="button button-secondary" type="button" disabled={busy} onClick={() => revokeAccess(item)}>Revoke</button></td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+          </Panel>
+        )}
       </DashboardShell>
     </ProtectedRoute>
   );
